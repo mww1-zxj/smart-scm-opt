@@ -1,0 +1,20 @@
+{
+  "n": 500,
+  "dedup_attempts": 500,
+  "input_len_mean": 122.4,
+  "input_len_min": 119,
+  "input_len_max": 127,
+  "output_len_mean": 93.2,
+  "output_len_min": 62,
+  "output_len_max": 175,
+  "scenario_counts": {
+    "正常补货": 156,
+    "缺货风险": 100,
+    "交期延迟": 82,
+    "呆滞清仓": 79,
+    "促销备货": 51,
+    "间歇需求": 32
+  },
+  "train_n": 450,
+  "val_n": 50
+}

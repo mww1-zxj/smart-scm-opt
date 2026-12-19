@@ -1,0 +1,108 @@
+{
+  "as_of": "2026-03-01",
+  "n_sku": 80,
+  "n_warehouse": 3,
+  "n_series": 240,
+  "n_days": 425,
+  "best_model": "梯度提升HGB",
+  "best_wape": 0.46183230397120134,
+  "model_summary": [
+    {
+      "model": "梯度提升HGB",
+      "MAE": 23.4243,
+      "RMSE": 43.1183,
+      "WAPE": 0.4618,
+      "Bias": 0.0249
+    },
+    {
+      "model": "指数平滑SES",
+      "MAE": 25.2304,
+      "RMSE": 45.0961,
+      "WAPE": 0.497,
+      "Bias": 2.4761
+    },
+    {
+      "model": "移动平均MA28",
+      "MAE": 25.3646,
+      "RMSE": 45.065,
+      "WAPE": 0.4997,
+      "Bias": 3.275
+    },
+    {
+      "model": "季节朴素",
+      "MAE": 32.1977,
+      "RMSE": 61.9662,
+      "WAPE": 0.6343,
+      "Bias": 2.376
+    }
+  ],
+  "interval_coverage": 0.7401,
+  "high_risk_count": 63,
+  "obsolete_count": 30,
+  "suggested_order_value": 1477736.23,
+  "mc_reps": 20,
+  "backtest_base": {
+    "opt_fill": 0.9641,
+    "opt_inv": 4087324.0504,
+    "opt_turn": 15.2938,
+    "fix_fill": 0.9647,
+    "fix_inv": 4648893.9368,
+    "fix_turn": 17.3995
+  },
+  "quality": {
+    "sales": {
+      "行数": 102000,
+      "序列数": 240,
+      "期望序列数": 240,
+      "天数": 425,
+      "期望天数": 425,
+      "缺失值总数": 0,
+      "需求负数行": 0,
+      "销量超过需求行": 0,
+      "在手库存负数行": 0,
+      "重复主键行": 0,
+      "缺货率(序列天)": 0.0247,
+      "通过": true
+    },
+    "forecast": {
+      "预测行数": 7200,
+      "预测天数": 30,
+      "期望天数": 30,
+      "负预测行": 0,
+      "区间倒挂行(p90<p10)": 0,
+      "缺失值总数": 0,
+      "通过": true
+    }
+  },
+  "instruction_stats": {
+    "n": 500,
+    "dedup_attempts": 500,
+    "input_len_mean": 122.4,
+    "input_len_min": 119,
+    "input_len_max": 127,
+    "output_len_mean": 93.2,
+    "output_len_min": 62,
+    "output_len_max": 175,
+    "scenario_counts": {
+      "正常补货": 156,
+      "缺货风险": 100,
+      "交期延迟": 82,
+      "呆滞清仓": 79,
+      "促销备货": 51,
+      "间歇需求": 32
+    },
+    "train_n": 450,
+    "val_n": 50
+  },
+  "abc_xyz_counts": {
+    "AX": 27,
+    "AY": 3,
+    "AZ": 4,
+    "BX": 20,
+    "BZ": 4,
+    "CX": 15,
+    "CY": 5,
+    "CZ": 2
+  },
+  "runtime_sec": 295.0
+}

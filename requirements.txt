@@ -1,0 +1,9 @@
+numpy>=1.26
+pandas>=2.1
+scipy>=1.11
+scikit-learn>=1.5
+matplotlib>=3.6
+# 以下为可选：交互看板 app.py 需要；静态看板 dashboard.html 免安装
+streamlit>=1.30
+# 开发/测试可选
+pytest>=8.0
