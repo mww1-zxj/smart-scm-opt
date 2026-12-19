@@ -1,0 +1,9 @@
+# LoRA 微调依赖（GPU 环境，Python >= 3.10）
+# 已验证兼容组合：固定版本避免新版 transformers 联网校验/接口变更等问题。
+# torch 由 GPU 镜像提供（需与 CUDA 版本匹配），此处只给下限不锁版，
+# 避免 pip 重装与镜像 CUDA 不匹配的 wheel。
+torch>=2.4
+transformers==4.57.3
+peft==0.17.1
+datasets==3.6.0
+accelerate==1.10.1

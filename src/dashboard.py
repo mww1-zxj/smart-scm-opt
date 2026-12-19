@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 import pandas as pd
 
@@ -33,8 +34,19 @@ def build_dashboard(metrics: dict, plan: pd.DataFrame, forecast: pd.DataFrame,
                  "warning", "stock_value", "reason"]
     payload = {"metrics": metrics, "plan": plan[plan_cols].to_dict("records"),
                "series": series_data, "attributions": attributions}
-    data_json = json.dumps(payload, ensure_ascii=False)
+    data_json = json.dumps(_sanitize(payload), ensure_ascii=False, allow_nan=False)
     return _TEMPLATE.replace("__DATA_JSON__", data_json)
+
+
+def _sanitize(obj):
+    """NaN/Inf -> None，保证内嵌 JSON 合法（mu_d=0 时 cover_days 可能为 NaN）。"""
+    if isinstance(obj, dict):
+        return {k: _sanitize(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize(v) for v in obj]
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
+    return obj
 
 
 _TEMPLATE = r"""<!DOCTYPE html>
@@ -66,7 +78,7 @@ section{display:none}section.on{display:block}canvas{width:100%;height:340px;bac
 </nav>
 <main>
 <section id="overview" class="on"><div class="grid" id="kpis"></div>
-<div class="card" style="margin-top:14px"><h3>模型滚动验证对比（3原点×30天，WAPE越小越好）</h3><div id="modelTable"></div>
+<div class="card" style="margin-top:14px"><h3>模型滚动验证对比（多原点×30天覆盖四季，WAPE越小越好）</h3><div id="modelTable"></div>
 <p class="note" id="btNote"></p></div></section>
 
 <section id="forecast"><div class="filters"><select id="seriesSel"></select></div>
@@ -85,10 +97,12 @@ section{display:none}section.on{display:block}canvas{width:100%;height:340px;bac
 <input id="rQ" placeholder="搜索SKU/名称"></div><div class="card"><div id="repTable"></div></div>
 <p class="note">补货建议含可解释理由：服务水平分档（A95%/B90%/C85%）、安全库存、交期波动、促销计划。</p></section>
 
-<section id="ai"><p class="note">以下为规则模板生成的归因示例（已标注），GPU阶段微调 Qwen2.5-7B 后由模型生成同格式文本。</p><div id="attrs"></div></section>
+<section id="ai"><p class="note">归因示例由流水线自动注入：含微调模型生成（标注来源）与规则模板回退示例；模型输出经规则校验器拦截不一致数字。</p><div id="attrs"></div></section>
 </main>
 <script>
 const D=__DATA_JSON__, M=D.metrics;
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const num=(v,d=0)=>v==null||isNaN(v)?'—':Number(v).toFixed(d);
 document.getElementById('asof').textContent=M.as_of;
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('nav button').forEach(x=>x.classList.remove('on'));b.classList.add('on');
@@ -100,9 +114,9 @@ const kpis=[[M.n_sku+' SKU × '+M.n_warehouse+'仓','仿真序列 '+M.n_series+'
  [M.high_risk_count+' 条','高缺货风险 SKU-仓库'],
  [M.obsolete_count+' 条','呆滞预警（覆盖>90天）'],
  ['¥'+Math.round(M.suggested_order_value).toLocaleString(),'本周期建议订货金额（仿真）']];
-document.getElementById('kpis').innerHTML=kpis.map(k=>`<div class="card"><div class="kpi">${k[0]}</div><div class="lab">${k[1]}</div></div>`).join('');
+document.getElementById('kpis').innerHTML=kpis.map(k=>`<div class="card"><div class="kpi">${esc(k[0])}</div><div class="lab">${esc(k[1])}</div></div>`).join('');
 document.getElementById('modelTable').innerHTML='<table><tr><th>模型</th><th>MAE</th><th>RMSE</th><th>WAPE</th><th>Bias</th></tr>'+
- M.model_summary.map(r=>`<tr><td>${r.model}</td><td>${r.MAE.toFixed(2)}</td><td>${r.RMSE.toFixed(2)}</td><td>${(r.WAPE*100).toFixed(1)}%</td><td>${r.Bias.toFixed(2)}</td></tr>`).join('')+'</table>';
+ M.model_summary.map(r=>`<tr><td>${esc(r.model)}</td><td>${r.MAE.toFixed(2)}</td><td>${r.RMSE.toFixed(2)}</td><td>${(r.WAPE*100).toFixed(1)}%</td><td>${r.Bias.toFixed(2)}</td></tr>`).join('')+'</table>';
 const bt=M.backtest_base;
 document.getElementById('btNote').textContent=`仿真回测（基准情景，蒙特卡洛${M.mc_reps}次均值）：优化策略满足率${(bt.opt_fill*100).toFixed(1)}%、平均库存¥${Math.round(bt.opt_inv).toLocaleString()}、周转${bt.opt_turn.toFixed(1)}天；固定策略满足率${(bt.fix_fill*100).toFixed(1)}%、平均库存¥${Math.round(bt.fix_inv).toLocaleString()}、周转${bt.fix_turn.toFixed(1)}天。`;
 const sel=document.getElementById('seriesSel');
@@ -130,17 +144,17 @@ function renderWarn(){const wh=wWh.value,cat=wCat.value,abc=wAbc.value,q=wQ.valu
  const rows=D.plan.filter(r=>(!wh||r.warehouse===wh)&&(!cat||r.category===cat)&&(!abc||r.abc_xyz[0]===abc)
   &&(!q||r.sku_id.includes(q)||r.sku_name.includes(q))&&r.warning!=='正常').slice(0,60);
  warnTable.innerHTML='<table><tr><th>SKU</th><th>仓库</th><th>分类</th><th>在手</th><th>覆盖天数</th><th>预警</th><th>风险</th></tr>'+
-  rows.map(r=>`<tr><td>${r.sku_id} ${r.sku_name}</td><td>${r.warehouse}</td><td>${r.abc_xyz}</td><td>${Math.round(r.on_hand)}</td><td>${Math.round(r.cover_days)}</td><td>${r.warning}</td><td>${riskTag(r.stockout_risk)}</td></tr>`).join('')+'</table>'
+  rows.map(r=>`<tr><td>${esc(r.sku_id)} ${esc(r.sku_name)}</td><td>${esc(r.warehouse)}</td><td>${esc(r.abc_xyz)}</td><td>${Math.round(r.on_hand)}</td><td>${num(r.cover_days)}</td><td>${esc(r.warning)}</td><td>${riskTag(r.stockout_risk)}</td></tr>`).join('')+'</table>'
   +`<p class="note">共 ${rows.length} 条（最多显示60条）</p>`;}
 function renderRep(){const wh=rWh.value,risk=rRisk.value,q=rQ.value.trim();
  const rows=D.plan.filter(r=>(!wh||r.warehouse===wh)&&(!risk||r.stockout_risk===risk)
   &&(!q||r.sku_id.includes(q)||r.sku_name.includes(q))).slice(0,60);
  repTable.innerHTML='<table><tr><th>SKU</th><th>仓库</th><th>日均预测</th><th>安全库存</th><th>ROP</th><th>建议订货</th><th>风险</th><th>理由</th></tr>'+
-  rows.map(r=>`<tr><td>${r.sku_id} ${r.sku_name}</td><td>${r.warehouse}</td><td>${r.mu_d.toFixed(1)}</td><td>${Math.round(r.safety_stock)}</td><td>${Math.round(r.rop)}</td><td><b>${r.suggested_qty}</b></td><td>${riskTag(r.stockout_risk)}</td><td style="max-width:340px">${r.reason}</td></tr>`).join('')+'</table>'
+  rows.map(r=>`<tr><td>${esc(r.sku_id)} ${esc(r.sku_name)}</td><td>${esc(r.warehouse)}</td><td>${r.mu_d.toFixed(1)}</td><td>${Math.round(r.safety_stock)}</td><td>${Math.round(r.rop)}</td><td><b>${r.suggested_qty}</b></td><td>${riskTag(r.stockout_risk)}</td><td style="max-width:340px">${esc(r.reason)}</td></tr>`).join('')+'</table>'
   +`<p class="note">共 ${rows.length} 条（最多显示60条）</p>`;}
 ['wWh','wCat','wAbc','wQ'].forEach(id=>document.getElementById(id).oninput=renderWarn);
 ['rWh','rRisk','rQ'].forEach(id=>document.getElementById(id).oninput=renderRep);
 renderWarn();renderRep();
 document.getElementById('attrs').innerHTML=D.attributions.map(a=>
- `<div class="attr"><b>${a.title}</b><br>${a.text}</div>`).join('');
+ `<div class="attr"><b>${esc(a.title)}</b><br>${esc(a.text)}</div>`).join('');
 </script></body></html>"""

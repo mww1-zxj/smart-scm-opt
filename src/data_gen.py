@@ -1,7 +1,7 @@
 """仿真供应链数据生成（固定随机种子，可复现）。
 
 生成逻辑（全部为仿真假设，不冒充真实企业数据）：
-- 80 个 SKU x 3 个仓库 = 240 条 SKU-仓库序列，425 天日粒度。
+- 80 个 SKU x 3 个仓库 = 240 条 SKU-仓库序列，730 天（两年）日粒度，约 17.5 万行。
 - 需求 = 基准量 x 趋势 x 年季节性 x 星期效应 x 促销提升 x 随机噪声
   （Gamma-Poisson 混合，近似负二项分布，刻画零售需求的过离散特征）。
 - 部分 SKU 为衰退型（呆滞风险）、部分为间歇型（XYZ 的 Z 类）、部分为成长型。
@@ -101,11 +101,12 @@ def generate_demand(cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame
             seasonal = 1 + amp * np.sin(2 * np.pi * ((dates.dayofyear.values - (peak_month - 1) * 30) / 365.0) + phase)
             dow = dates.dayofweek.values
             dow_eff = np.where(dow >= 5, weekend_eff, np.where(dow == 0, 0.92, 1.0))
-            # 促销：每条序列随机 6-10 个促销窗口，3-7 天，提升 30%-90%
+            # 促销：每条序列每年随机 6-10 个促销窗口（按天数缩放），3-7 天，提升 30%-90%
             promo = np.zeros(d["n_days"], dtype=int)
             discount = np.zeros(d["n_days"])
-            for _ in range(rng.integers(6, 11)):
-                start = int(rng.integers(0, d["n_days"] - 7))
+            n_promo = max(1, int(round(rng.integers(6, 11) * d["n_days"] / 365.0)))
+            for _ in range(n_promo):
+                start = int(rng.integers(0, max(1, d["n_days"] - 7)))
                 length = int(rng.integers(3, 8))
                 promo[start:start + length] = 1
                 discount[start:start + length] = rng.uniform(0.1, 0.35)
@@ -130,9 +131,22 @@ def generate_demand(cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame
     return skus, suppliers, sales
 
 
+def round_up_moq_pack(qty: float, moq: int, pack_size: int) -> float:
+    """订货量取整：qty<=0 不订；否则至少 MOQ 且向上取整到包装规格整数倍。"""
+    if qty <= 0:
+        return 0.0
+    qty = max(float(qty), float(moq))
+    return float(np.ceil(qty / pack_size) * pack_size)
+
+
 def simulate_inventory(sales: pd.DataFrame, skus: pd.DataFrame, sup_map: pd.DataFrame,
                        rng: np.random.Generator) -> pd.DataFrame:
-    """历史库存流转：简单周补货策略，产生 on_hand / sales / lost_sales / stockout。"""
+    """历史库存流转：简单周补货策略，产生 on_hand / sales / lost_sales / stockout。
+
+    时序约定（pipeline 列口径）：每天先到货、再满足需求、最后下单；
+    pipeline[i] 为第 i 天下单后的在途总量（含当天新单、不含当天已到货）。
+    到货日超出仿真期末的订单仍计入 pipeline，不漏计。
+    """
     sku_map = skus.set_index("sku_id")
     out = []
     for (sku_id, wh), g in sales.sort_values("date").groupby(["sku_id", "warehouse"], sort=False):
@@ -144,29 +158,29 @@ def simulate_inventory(sales: pd.DataFrame, skus: pd.DataFrame, sup_map: pd.Data
         pipeline: dict[int, float] = {}
         bulk_stock: dict[int, float] = {}
         stock = float(np.mean(demand[:30]) * 14)
-        # 历史批量采购/大促备货遗留：衰退与间歇型 SKU 在第280/340/395天有概率大批到货，
-        # 形成真实的呆滞库存场景（仿真假设，README 已声明）
+        # 历史批量采购/大促备货遗留：衰退与间歇型 SKU 在后半程（约 55%/75%/92% 处）
+        # 有概率大批到货，形成真实的呆滞库存场景（仿真假设，README 已声明）
         if sku["profile"] in ("declining", "intermittent"):
-            for bulk_day in (280, 340, 395):
+            for bulk_day in sorted({int(n * f) for f in (0.55, 0.75, 0.92)}):
                 if bulk_day < n and rng.random() < 0.55:
                     qty_bulk = float(np.mean(demand[max(0, bulk_day - 30):bulk_day])
                                      * rng.uniform(70, 140))
                     bulk_stock[bulk_day] = bulk_stock.get(bulk_day, 0.0) + qty_bulk
         for i in range(n):
             stock += pipeline.pop(i, 0.0) + bulk_stock.pop(i, 0.0)
-            inbound[i] = sum(pipeline.values())
             sold[i] = min(demand[i], stock)
             lost[i] = demand[i] - sold[i]
             stock -= sold[i]
             on_hand[i] = stock
-            if i % 7 == 6:  # 每周补货：补到 21 天均量（历史简单策略）
+            if i % 7 == 6:  # 每周补货：补到 21 天均量（历史简单策略），满足 MOQ 与包装规格
                 target = np.mean(demand[max(0, i - 27):i + 1]) * 21
-                qty = max(0.0, target - stock - sum(pipeline.values()))
-                qty = np.ceil(qty / sku["pack_size"]) * sku["pack_size"]
-                if qty >= sku["moq"] or qty > 0:
+                qty = round_up_moq_pack(target - stock - sum(pipeline.values()),
+                                        int(sku["moq"]), int(sku["pack_size"]))
+                if qty > 0:
                     lead = max(1, int(round(rng.normal(sup["lead_time_mean"], sup["lead_time_std"]))))
-                    if i + lead < n:
-                        pipeline[i + lead] = pipeline.get(i + lead, 0.0) + qty
+                    # 到货日可超出期末：订单仍是在途，计入 pipeline 不漏计
+                    pipeline[i + lead] = pipeline.get(i + lead, 0.0) + qty
+            inbound[i] = sum(pipeline.values())  # 当天下单后的在途总量
         g = g.assign(sales=sold.astype(int), lost_sales=lost.astype(int),
                      on_hand=np.round(on_hand, 1), pipeline=np.round(inbound, 1),
                      stockout=(lost > 0).astype(int))

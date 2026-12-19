@@ -17,6 +17,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 from src.attribution import build_instruction_dataset, template_attribution, write_jsonl
+from src.validator import parse_engine_values, validate_generation
 from src.backtest import run_backtest
 from src.data_gen import generate_demand
 from src.dashboard import build_dashboard
@@ -28,7 +29,8 @@ ROOT = Path(__file__).resolve().parent
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                     datefmt="%H:%M:%S")
 log = logging.getLogger("pipeline")
-plt.rcParams["font.family"] = ["Noto Sans CJK JP", "DejaVu Sans"]  # 本机CJK字体注册名
+plt.rcParams["font.family"] = ["PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC",
+                              "Noto Sans CJK JP", "DejaVu Sans"]  # 跨平台中文字体回退
 plt.rcParams["axes.unicode_minus"] = False
 
 
@@ -37,6 +39,32 @@ def save_chart(fig, name: str) -> None:
     fig.savefig(ROOT / "assets" / name, dpi=150)
     plt.close(fig)
     log.info("图表 assets/%s", name)
+
+
+
+def load_eval_attributions(limit: int = 3) -> list[dict]:
+    """自动注入微调验收生成示例（finetune/eval_results.json）。
+
+    兼容旧结构（list）与新结构（{metrics, results, ...}）。旧结果标注
+    「上一轮微调（旧范式）」，GPU 重训后覆盖该文件即自动更新看板。
+    """
+    path = ROOT / "finetune" / "eval_results.json"
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return []
+    rows = data.get("results", []) if isinstance(data, dict) else data
+    out = []
+    for r in rows[:limit]:
+        text = r.get("generated") or r.get("output") or ""
+        if not text:
+            continue
+        inp = str(r.get("input", ""))[:40]
+        out.append({"title": f"微调模型生成（上一轮旧范式，待重训更新）· {inp}",
+                    "text": text})
+    return out
 
 
 def main() -> None:
@@ -57,22 +85,30 @@ def main() -> None:
     abc_xyz = classify_abc_xyz(sales, skus)
     abc_xyz.to_csv(ROOT / "outputs" / "abc_xyz.csv", index=False)
 
-    log.info("[3/7] 预测滚动验证（4模型 x 3原点）")
+    log.info("[3/7] 预测滚动验证（多模型 x 5原点覆盖四季）")
     sd = SeriesData(sales, skus)
     val = rolling_validation(sd, cfg, dict(zip(abc_xyz.sku_id, abc_xyz.abc)))
     val["summary"].to_csv(ROOT / "outputs" / "model_comparison.csv", index=False)
     val["by_origin"].to_csv(ROOT / "outputs" / "model_by_origin.csv", index=False)
     val["by_abc"].to_csv(ROOT / "outputs" / "model_by_abc.csv", index=False)
     val["importance"].to_csv(ROOT / "outputs" / "feature_importance.csv", index=False)
+    val["loss_comparison"].to_csv(ROOT / "outputs" / "loss_comparison.csv", index=False)
+    val["interval_by_origin"].to_csv(ROOT / "outputs" / "interval_by_origin.csv", index=False)
+    val["interval_by_abc"].to_csv(ROOT / "outputs" / "interval_by_abc.csv", index=False)
+    val["residual_sigma"].to_csv(ROOT / "outputs" / "residual_sigma.csv", index=False)
 
     log.info("[4/7] 未来30天预测（点预测+P10/P90）")
-    forecast = final_forecast(sd, cfg)
+    abc_map = dict(zip(abc_xyz.sku_id, abc_xyz.abc))
+    forecast = final_forecast(sd, cfg, hgb_variant=val["selected_hgb_variant"],
+                              conformal_corrections=val["conformal_corrections"],
+                              abc_map=abc_map)
     quality["forecast"] = check_forecast(forecast, cfg)
     assert quality["forecast"]["通过"], quality
     forecast.to_csv(ROOT / "outputs" / "forecast_30d.csv", index=False)
 
     log.info("[5/7] 库存优化与补货计划")
-    plan = build_replenishment_plan(sales, skus, suppliers, forecast, abc_xyz, cfg)
+    plan = build_replenishment_plan(sales, skus, suppliers, forecast, abc_xyz, cfg,
+                                   residual_sigma=val["residual_sigma"])
     plan = plan.merge(abc_xyz[["sku_id", "annual_value"]], on="sku_id")
     plan.to_csv(ROOT / "outputs" / "replenishment_plan.csv", index=False)
 
@@ -81,9 +117,10 @@ def main() -> None:
     backtest.to_csv(ROOT / "outputs" / "backtest_scenarios.csv", index=False)
 
     log.info("[7/7] 归因示例 + 微调指令数据 + 看板 + 图表")
+    attributions = load_eval_attributions()
     top_warn = plan[plan["warning"] != "正常"].head(6)
-    attributions = [{"title": f"{r['sku_id']} {r['sku_name']} · {r['warehouse']} · {r['warning']}",
-                     "text": template_attribution(r)} for _, r in top_warn.iterrows()]
+    attributions += [{"title": f"{r['sku_id']} {r['sku_name']} · {r['warehouse']} · {r['warning']}（规则模板）",
+                      "text": template_attribution(r, cfg)} for _, r in top_warn.iterrows()]
 
     inst, inst_stats = build_instruction_dataset(plan, cfg)
     rng_split = inst.sample(frac=1.0, random_state=cfg["seed"]).reset_index(drop=True)
@@ -94,15 +131,25 @@ def main() -> None:
     (ROOT / "finetune" / "dataset_stats.json").write_text(
         json.dumps(inst_stats, ensure_ascii=False, indent=2), encoding="utf-8")
     sample = rng_split.head(10)
-    check_md = ["# 微调指令数据抽检记录（10条）", "",
-                "抽检方法：随机抽10条，逐条核对输入字段完整性、输出决策与安全库存/ROP公式一致性、",
-                "输出引用数字与输入是否对应、是否出现编造信息。生成方式为规则引擎，标签与优化层公式同源。", ""]
+    check_md = ["# 微调指令数据抽检记录（10条，程序化校验）", "",
+                "校验方法：逐条用 src/validator.py 解析 input 中引擎计算结果（SS/ROP/订至水平/",
+                "建议量），与 output 引用数字及决策方向逐项比对；任一不一致即断言失败、流水线中止。",
+                "新范式：引擎算数字、LLM 只做归因，标签与优化层公式同源。", ""]
+    n_pass = 0
     for i, r in enumerate(sample.itertuples(), 1):
+        engine = parse_engine_values(r.input)
+        assert engine, f"样本{i} input 未解析到引擎计算结果"
+        # OOD 样本默认严格拦截生成；标签本身校验时关闭严格拦截，只验数字与决策
+        res = validate_generation(r.output, engine, strict_ood=False)
+        assert res["numeric_ok"] and res["decision"]["ok"], (i, res["reasons"])
+        n_pass += 1
+        checks = "；".join(f"{k}={'✓' if v['ok'] else '✗'}" for k, v in res["checks"].items())
         check_md += [f"## 样本{i}（情景：{r.scenario}）", f"- 输入：{r.input}", f"- 输出：{r.output}",
-                     "- 核查：字段完整 ✓；决策与公式一致 ✓；数字对应 ✓；无编造 ✓", ""]
+                     f"- 程序校验：{checks}；决策一致 ✓", ""]
+    check_md.insert(4, f"结果：{n_pass}/10 通过程序化校验。\n")
     (ROOT / "finetune" / "抽检记录.md").write_text("\n".join(check_md), encoding="utf-8")
 
-    base = backtest[backtest["情景"] == "基准"].set_index("策略")
+    base = backtest[backtest["scenario"] == "基准"].set_index("strategy")
     metrics = {
         "as_of": str(sales["date"].max().date()),
         "n_sku": int(len(skus)), "n_warehouse": len(cfg["data"]["warehouses"]),
@@ -117,11 +164,21 @@ def main() -> None:
         "suggested_order_value": float((plan["suggested_qty"] * plan["unit_cost"]).sum()),
         "mc_reps": cfg["inventory"]["monte_carlo_reps"],
         "backtest_base": {
-            "opt_fill": float(base.loc["优化策略", "满足率"]), "opt_inv": float(base.loc["优化策略", "平均库存金额"]),
-            "opt_turn": float(base.loc["优化策略", "周转天数"]),
-            "fix_fill": float(base.loc["固定策略", "满足率"]), "fix_inv": float(base.loc["固定策略", "平均库存金额"]),
-            "fix_turn": float(base.loc["固定策略", "周转天数"]),
+            "opt_fill": float(base.loc["HGB滚动预测+优化策略", "fill_rate"]),
+            "opt_inv": float(base.loc["HGB滚动预测+优化策略", "avg_inventory"]),
+            "opt_turn": float(base.loc["HGB滚动预测+优化策略", "turnover_days"]),
+            "hist_fill": float(base.loc["历史均值+优化策略", "fill_rate"]),
+            "hist_inv": float(base.loc["历史均值+优化策略", "avg_inventory"]),
+            "hist_turn": float(base.loc["历史均值+优化策略", "turnover_days"]),
+            "fix_fill": float(base.loc["固定21天", "fill_rate"]),
+            "fix_inv": float(base.loc["固定21天", "avg_inventory"]),
+            "fix_turn": float(base.loc["固定21天", "turnover_days"]),
         },
+        "selected_hgb_variant": val["selected_hgb_variant"],
+        "loss_comparison": val["loss_comparison"].round(4).to_dict("records"),
+        "interval_coverage_raw": round(val["interval_coverage_raw"], 4),
+        "interval_coverage_calibrated": round(val["interval_coverage_calibrated"], 4),
+        "backtest": backtest.round(4).to_dict("records"),
         "quality": quality, "instruction_stats": inst_stats,
         "abc_xyz_counts": abc_xyz["abc_xyz"].value_counts().sort_index().to_dict(),
         "runtime_sec": round(time.time() - t0, 1),
@@ -135,7 +192,7 @@ def main() -> None:
     fig, ax = plt.subplots(figsize=(8, 4.2))
     s = val["summary"]
     ax.barh(s["model"], s["WAPE"] * 100, color=["#2563eb" if m == val["best_model"] else "#94a3b8" for m in s["model"]])
-    ax.set_xlabel("WAPE %（滚动验证均值，越小越好）"); ax.set_title("模型对比：3原点×30天滚动验证（仿真数据）")
+    ax.set_xlabel("WAPE %（滚动验证均值，越小越好）"); ax.set_title("模型对比：5原点×30天滚动验证覆盖四季（仿真数据）")
     for i, v in enumerate(s["WAPE"] * 100):
         ax.text(v + 0.3, i, f"{v:.1f}%", va="center")
     save_chart(fig, "model_comparison.png")
@@ -158,11 +215,12 @@ def main() -> None:
     save_chart(fig, "forecast_example.png")
 
     fig, axes = plt.subplots(1, 2, figsize=(9, 4.2))
-    bt = backtest[backtest["情景"] == "基准"]
-    axes[0].bar(bt["策略"], bt["满足率"] * 100, color=["#2563eb", "#94a3b8"])
+    bt = backtest[backtest["scenario"] == "基准"]
+    colors = ["#94a3b8", "#38bdf8", "#2563eb"][:len(bt)]
+    axes[0].bar(bt["strategy"], bt["fill_rate"] * 100, color=colors)
     axes[0].set_ylabel("满足率 %"); axes[0].set_title("基准情景满足率（仿真回测）")
-    axes[0].set_ylim(min(90, bt["满足率"].min() * 100 - 2), 100)
-    axes[1].bar(bt["策略"], bt["平均库存金额"] / 10000, color=["#2563eb", "#94a3b8"])
+    axes[0].set_ylim(min(90, bt["fill_rate"].min() * 100 - 2), 100)
+    axes[1].bar(bt["strategy"], bt["avg_inventory"] / 10000, color=colors)
     axes[1].set_ylabel("平均库存金额（万元）"); axes[1].set_title("基准情景平均库存（仿真回测）")
     save_chart(fig, "backtest_base.png")
 
