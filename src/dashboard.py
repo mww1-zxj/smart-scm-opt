@@ -78,7 +78,7 @@ section{display:none}section.on{display:block}canvas{width:100%;height:340px;bac
 </nav>
 <main>
 <section id="overview" class="on"><div class="grid" id="kpis"></div>
-<div class="card" style="margin-top:14px"><h3>模型滚动验证对比（多原点×30天覆盖四季，WAPE越小越好）</h3><div id="modelTable"></div>
+<div class="card" style="margin-top:14px"><h3>模型对比（前4原点选优均值；第5原点为纯测试集，WAPE越小越好）</h3><div id="modelTable"></div>
 <p class="note" id="btNote"></p></div></section>
 
 <section id="forecast"><div class="filters"><select id="seriesSel"></select></div>
@@ -109,8 +109,8 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('section').forEach(s=>s.classList.remove('on'));
  document.getElementById(b.dataset.t).classList.add('on');});
 const kpis=[[M.n_sku+' SKU × '+M.n_warehouse+'仓','仿真序列 '+M.n_series+' 条 · '+M.n_days+' 天'],
- [(M.best_wape*100).toFixed(1)+'%','最优模型 '+M.best_model+' WAPE（滚动验证）'],
- [(M.interval_coverage*100).toFixed(0)+'%','P10–P90 区间实际覆盖率'],
+ [(M.best_wape*100).toFixed(1)+'%','选优集最优 '+M.best_model+' WAPE（前4原点）'],
+ [(M.interval_coverage*100).toFixed(0)+'%','P10–P90 校准覆盖率（选优集）'],
  [M.high_risk_count+' 条','高缺货风险 SKU-仓库'],
  [M.obsolete_count+' 条','呆滞预警（覆盖>90天）'],
  ['¥'+Math.round(M.suggested_order_value).toLocaleString(),'本周期建议订货金额（仿真）']];
@@ -118,7 +118,7 @@ document.getElementById('kpis').innerHTML=kpis.map(k=>`<div class="card"><div cl
 document.getElementById('modelTable').innerHTML='<table><tr><th>模型</th><th>MAE</th><th>RMSE</th><th>WAPE</th><th>Bias</th></tr>'+
  M.model_summary.map(r=>`<tr><td>${esc(r.model)}</td><td>${r.MAE.toFixed(2)}</td><td>${r.RMSE.toFixed(2)}</td><td>${(r.WAPE*100).toFixed(1)}%</td><td>${r.Bias.toFixed(2)}</td></tr>`).join('')+'</table>';
 const bt=M.backtest_base;
-document.getElementById('btNote').textContent=`仿真回测（基准情景，蒙特卡洛${M.mc_reps}次均值）：优化策略满足率${(bt.opt_fill*100).toFixed(1)}%、平均库存¥${Math.round(bt.opt_inv).toLocaleString()}、周转${bt.opt_turn.toFixed(1)}天；固定策略满足率${(bt.fix_fill*100).toFixed(1)}%、平均库存¥${Math.round(bt.fix_inv).toLocaleString()}、周转${bt.fix_turn.toFixed(1)}天。`;
+document.getElementById('btNote').textContent=`仿真回测（基准情景，蒙特卡洛${M.mc_reps}次均值）：HGB策略满足率${(bt.opt_fill*100).toFixed(1)}%（A类${(bt.opt_fill_a*100).toFixed(1)}%、金额加权${(bt.opt_fill_value*100).toFixed(1)}%）、平均库存¥${Math.round(bt.opt_inv).toLocaleString()}；历史均值策略满足率${(bt.hist_fill*100).toFixed(1)}%（A类${(bt.hist_fill_a*100).toFixed(1)}%、金额加权${(bt.hist_fill_value*100).toFixed(1)}%）、平均库存¥${Math.round(bt.hist_inv).toLocaleString()}；固定策略满足率${(bt.fix_fill*100).toFixed(1)}%、平均库存¥${Math.round(bt.fix_inv).toLocaleString()}。`;
 const sel=document.getElementById('seriesSel');
 Object.keys(D.series).forEach(k=>{const o=document.createElement('option');o.value=k;o.textContent=k.replace('|',' · ');sel.appendChild(o);});
 function draw(key){const s=D.series[key],cv=document.getElementById('chart'),ctx=cv.getContext('2d');

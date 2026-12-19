@@ -10,19 +10,25 @@
      - poisson：Poisson 损失（计数需求的自然选择，预测均值）
      category/warehouse 以 categorical_features 原生类别特征进入 HGB，
      不再当作有序数值切分。
-验证方式：config 可配的多个滚动原点（默认 5 个、预测窗覆盖四季）、
-每原点预测未来 30 天；训练样本的预测目标日严格不晚于原点，特征只用
-原点及以前的需求（促销/折扣为事先已知的计划协变量），杜绝时间泄漏，
-见 tests/test_no_leakage.py。
+验证协议：config 可配的多个滚动原点（默认 5 个、预测窗覆盖四季）、
+每原点预测未来 30 天；前 n-1 个原点（默认前 4 个）为 selection，
+用于选优（Poisson vs ensemble、best_model）/conformal 校准/
+residual_sigma/特征重要性，最后 1 个原点为 test，只报告测试指标、
+不参与任何选优与校准。训练样本的预测目标日严格不晚于原点，特征只用
+原点及以前的需求（促销/折扣为事先已知的计划协变量）；ABC 分层可按
+原点传参（callable 或 {原点日期: {sku: abc}}），避免全期分层泄漏，
+杜绝时间泄漏，见 tests/test_no_leakage.py。
 预测区间：P10/P90 分位数模型 + Split Conformal（CQR）校准——按
-ABC x 步长桶（1-7/8-14/15+ 天）用更早原点的样本外残差校准当前原点，
-校准集与评估集时间上严格分离（只用评估原点当日及以前已实现的实际值），
+ABC x 步长桶（1-7/8-14/15+ 天）用更早 selection 原点的样本外残差
+校准当前原点（test 原点同理，只用 selection 分数），校准集与评估集
+时间上严格分离（只用评估原点当日及以前已实现的实际值），
 名义覆盖率 80%（config forecast.conformal_alpha 可配）。
 """
 from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Mapping
 
 import numpy as np
 import pandas as pd
@@ -277,50 +283,202 @@ def apply_conformal_corrections(p10: np.ndarray, p90: np.ndarray, abc: np.ndarra
     return lo, hi
 
 
-def rolling_validation(sd: SeriesData, cfg: dict, abc_map: dict[str, str],
+def _abc_map_mode(abc_map) -> str:
+    """识别 abc_map 传参形态：none / callable / per_origin / legacy_dict。"""
+    if abc_map is None:
+        return "none"
+    if callable(abc_map):
+        return "callable"
+    if isinstance(abc_map, Mapping):
+        if any(isinstance(v, Mapping) for v in abc_map.values()):
+            return "per_origin"
+        return "legacy_dict"
+    raise TypeError(
+        "abc_map 须为 None、{sku_id: abc} dict、{原点日期字符串: {sku_id: abc}} "
+        f"dict 或 callable(origin_index, origin_date) -> dict，收到 {type(abc_map).__name__}")
+
+
+def _resolve_abc_map(abc_map, origin_index: int | None,
+                     origin_date: pd.Timestamp) -> dict[str, str]:
+    """把 abc_map 解析为某个原点的 {sku_id: abc}。
+
+    三种形态（防 ABC 全期分层泄漏，见 rolling_validation 文档）：
+      - callable(origin_index, origin_date) -> {sku_id: abc}：每原点调用一次，
+        origin_date 为 pd.Timestamp；final_forecast 调用时 origin_index=None、
+        origin_date 为最终原点日期。调用方须只用 origin_date 及以前的数据计算。
+      - {原点日期字符串 "YYYY-MM-DD": {sku_id: abc}}：按原点日期取对应分层，
+        缺该原点的键直接报错（不静默回退到全期分层）。
+      - {sku_id: abc}（旧形态，向后兼容）：所有原点共用同一分层，调用方须
+        自行保证口径（若用全期数据算出，验证期分层存在泄漏）。
+    None / 空 dict 返回 {}，上层统一填 "ALL"。
+    """
+    mode = _abc_map_mode(abc_map)
+    if mode == "none":
+        return {}
+    if mode == "callable":
+        resolved = abc_map(origin_index, origin_date)
+        if not isinstance(resolved, Mapping):
+            raise TypeError(
+                f"abc_map callable 须返回 {{sku_id: abc}} dict，收到 {type(resolved).__name__}")
+        return dict(resolved)
+    if mode == "per_origin":
+        key = origin_date.strftime("%Y-%m-%d")
+        normalized = {}
+        for k, v in abc_map.items():
+            if not isinstance(v, Mapping):
+                continue
+            date_key = k[:10] if isinstance(k, str) else pd.Timestamp(k).strftime("%Y-%m-%d")
+            normalized[date_key] = v
+        if key not in normalized:
+            raise ValueError(
+                f"abc_map 缺少原点 {key} 的分层（可用键: {sorted(normalized)}）；"
+                "每个验证原点都须提供该原点及以前数据算出的 abc_map")
+        return dict(normalized[key])
+    return dict(abc_map)
+
+
+def _by_abc(detail: pd.DataFrame) -> pd.DataFrame:
+    """detail 子集（单一 split）按 model x abc 汇总指标（含 Bias/BiasPct）。"""
+    rows = []
+    for (model, abc), g in detail.groupby(["model", "abc"]):
+        rows.append({"model": model, "abc": abc, "n": len(g),
+                     **metrics(g["actual"].values, g["pred"].values)})
+    return pd.DataFrame(rows).sort_values(["model", "abc"]).reset_index(drop=True)
+
+
+def _interval_by_abc(sel_detail: pd.DataFrame, alpha: float) -> pd.DataFrame:
+    """选中变体 detail 子集（单一 split）按 abc 汇总原始/校准区间覆盖率与宽度。
+
+    校准列只含已校准原点的行，原始列含该 split 全部行，两列分母不同、
+    宽度不可直接跨列比（与旧口径一致）。
+    """
+    rows = []
+    for abc, g in sel_detail.groupby("abc"):
+        gc = g[g["calibrated"]]
+        rows.append({
+            "abc": abc, "n": len(g),
+            "coverage_raw": float(np.mean((g["actual"] >= g["p10_raw"]) & (g["actual"] <= g["p90_raw"]))),
+            "coverage_calibrated": (float(np.mean((gc["actual"] >= gc["p10"]) & (gc["actual"] <= gc["p90"])))
+                                    if len(gc) else np.nan),
+            "width_raw": float(np.mean(g["p90_raw"] - g["p10_raw"])),
+            "width_calibrated": float(np.mean(gc["p90"] - gc["p10"])) if len(gc) else np.nan,
+            "nominal_coverage": 1 - alpha,
+        })
+    return pd.DataFrame(rows)
+
+
+def _interval_summary(sel_detail: pd.DataFrame, interval_by_origin: pd.DataFrame,
+                      alpha: float, split: str, origin_dates: list[str]) -> dict:
+    """单个 split 的区间汇总（选中变体、池化）：raw 含全部原点，calibrated
+    只含已校准原点。n_calibration_by_origin 记录每原点校准时实际用的
+    校准样本数（时间分离过滤后），供审计校准集来源。"""
+    gc = sel_detail[sel_detail["calibrated"]]
+    return {
+        "split": split,
+        "origin_dates": list(origin_dates),
+        "nominal_coverage": 1 - alpha,
+        "conformal_alpha": alpha,
+        "n": int(len(sel_detail)),
+        "coverage_raw": float(np.mean((sel_detail["actual"] >= sel_detail["p10_raw"])
+                                      & (sel_detail["actual"] <= sel_detail["p90_raw"]))),
+        "width_raw": float(np.mean(sel_detail["p90_raw"] - sel_detail["p10_raw"])),
+        "n_calibrated": int(len(gc)),
+        "coverage_calibrated": (float(np.mean((gc["actual"] >= gc["p10"]) & (gc["actual"] <= gc["p90"])))
+                                if len(gc) else float("nan")),
+        "width_calibrated": float(np.mean(gc["p90"] - gc["p10"])) if len(gc) else float("nan"),
+        "n_calibration_by_origin": {
+            str(r.origin_date): int(r.n_calibration)
+            for r in interval_by_origin.itertuples()},
+    }
+
+
+def rolling_validation(sd: SeriesData, cfg: dict, abc_map=None,
                        variants: tuple[str, ...] = HGB_VARIANTS) -> dict:
-    """多滚动原点验证基线与 HGB 损失变体（Poisson vs 平方+绝对集成）并选优。
+    """滚动原点验证：前 n-1 个原点选优/校准，最后 1 个原点纯测试。
 
-    原点由 cfg forecast.validation_origins_offset 配置（距期末天数，默认
-    5 个原点、预测窗覆盖四季）。区间用更早原点的样本外分数做 split
-    conformal 校准（校准实际值日期 <= 当前原点，时间上严格分离；首个
-    原点无校准集，只报原始分位数覆盖率）。
+    协议（selection / test 严格分离，至少 2 个原点；本项目 config
+    validation_origins_offset=[365, 275, 185, 95, 30] 共 5 原点，
+    前 4 个为 selection、第 5 个为 test）：
+      - selection 原点：Poisson vs ensemble 选优、best_model、conformal
+        校准、residual_sigma、特征重要性（用最后一个 selection 原点的
+        模型与数据）全部只用 selection 原点。selection 内 conformal 仍
+        顺序校准：第 k 个 selection 原点只用更早 selection 原点、且实际值
+        日期 <= 当前原点的样本外分数（首个 selection 原点无校准集）。
+      - test 原点（最后 1 个）：只产出测试指标，绝不参与选优/校准/
+        residual_sigma/重要性。test 区间校准表只由 selection 原点分数
+        （且实际值日期 <= test 原点）拟合；test 自身分数不进任何校准池。
+      - conformal_corrections（传给 final_forecast）只由全部 selection
+        原点分数拟合（其实际值在最终原点前均已实现），不含 test 分数。
+      - 篡改 test 原点之后的需求，selected variant / loss_comparison /
+        conformal_corrections / residual_sigma / selection 指标逐值不变，
+        只有 test 指标变化（tests/test_no_leakage.py）。
 
-    返回 dict（旧键保持兼容，新增键供 coordinator 落盘/接线）：
-      summary / by_origin / by_abc（含 Bias 与 BiasPct）/ best_model /
-      interval_coverage_p10_p90（校准后覆盖率，校准原点上池化；无校准原点
-      时回退原始覆盖率）/ importance / detail（HGB 行含 p10_raw/p90_raw/
-      p10/p90 校准区间）
-      loss_comparison：变体对比表 [variant, model, MAE, RMSE, WAPE, Bias,
-        BiasPct, selection_score, n_origins, selected]，按各原点指标均值；
-        选优准则 selection_score = WAPE + |BiasPct|（补货场景系统性偏差
-        直接转化为库存偏差，只看 WAPE 会选中有偏模型；同一验证集上选优
-        存在选择偏差，见白皮书局限）。summary/best_model 仍按 WAPE 排名。
-      selected_hgb_variant："ensemble" 或 "poisson"，传给 final_forecast
-      interval_by_origin / interval_by_abc：原始 vs 校准覆盖率与区间宽度
-        （校准列只含已校准原点，原始列含全部原点，宽度不可直接跨列比）
-      interval_coverage_raw / interval_coverage_calibrated
-      conformal_corrections：用全部验证原点分数拟合的校正表，传给
-        final_forecast 给未来区间校准（验证窗实际值在最终原点前均已实现）
-      residual_sigma：选中变体样本外残差标准差 [sku_id, warehouse,
-        residual_sigma, residual_bias, residual_n]，传给
-        inventory.build_replenishment_plan(residual_sigma=...)
-      validation_origins：原点日期列表（字符串）
+    abc_map 防分层泄漏：ABC 若用全期数据算出，验证期分组就用了未来信息。
+    推荐按原点传参，使每个原点用「该原点及以前」数据算出的分层：
+      - callable(origin_index, origin_date) -> {sku_id: abc}，如
+        lambda i, d: dict(zip((a := classify_abc_xyz(
+            sales[sales["date"] <= d], skus)).sku_id, a.abc))
+        （origin_date 为 pd.Timestamp，origin_index 从 0 起、test 原点为
+        最后一个下标）；
+      - {原点日期字符串 "YYYY-MM-DD": {sku_id: abc}}，每原点一份；
+      - {sku_id: abc} 旧形态仍兼容（所有原点共用），但调用方须自行保证
+        口径——全期分层即验证期泄漏，本函数无法替调用方核实。
+    detail / by_abc / test_by_abc / conformal 分组均使用对应原点的 abc。
+
+    返回 dict（旧键保留兼容，但语义改为 selection 口径）：
+      summary（= selection_summary）/ best_model / by_abc /
+      interval_by_abc / interval_coverage_p10_p90（selection 校准后覆盖率，
+      无已校准 selection 原点时回退 selection 原始覆盖率）/
+      interval_coverage_raw / interval_coverage_calibrated（均为 selection）/
+      importance（最后 selection 原点）/ loss_comparison（selection，
+      n_origins = selection 原点数）/ selected_hgb_variant /
+      conformal_corrections（selection 分数拟合）/ residual_sigma
+      （selection 残差）/ by_origin / detail / interval_by_origin
+      （含全部原点，带 split 列 selection/test）/ validation_origins。
+      新增键：validation_protocol（selection/test 原点日期与用途、
+      abc_map 形态）/ selection_summary / test_summary（全部模型在 test
+      原点的 MAE/RMSE/WAPE/Bias/BiasPct）/ test_by_abc /
+      selection_interval / test_interval（raw/calibrated 覆盖率、宽度、
+      n、n_calibrated、每原点校准样本数；test_interval 另有
+      n_calibration）/ selection_interval_by_abc / test_interval_by_abc /
+      selection_by_origin / test_by_origin / selection_origins /
+      test_origin / conformal_calibration_origins /
+      conformal_n_calibration。
     """
     fc = cfg["forecast"]; horizon = fc["horizon"]
     alpha = float(fc.get("conformal_alpha", 0.2))
     min_cal = int(fc.get("conformal_min_calibration", 200))
     max_iter, q_iter = _hgb_iters(cfg)
     origins = sorted(sd.n_days - 1 - off for off in fc["validation_origins_offset"])
+    if len(origins) < 2:
+        raise ValueError(
+            f"验证协议至少需要 2 个原点（前 n-1 个选优/校准、最后 1 个纯测试），"
+            f"收到 {len(origins)} 个: validation_origins_offset={fc['validation_origins_offset']}")
+    if len(set(origins)) != len(origins):
+        raise ValueError(
+            f"validation_origins_offset 不能重复（原点须互不相同）: {fc['validation_origins_offset']}")
+    selection_origins, test_origin = origins[:-1], origins[-1]
+    selection_dates = [str(sd.dates[o].date()) for o in selection_origins]
+    test_date = str(sd.dates[test_origin].date())
+    abc_mode = _abc_map_mode(abc_map)
+    if abc_mode == "legacy_dict":
+        log.warning("abc_map 为旧形态 {sku_id: abc}，所有原点共用同一分层；"
+                    "若该分层用全期数据算出，验证期分组存在泄漏，"
+                    "建议改传 callable 或 {原点日期: {sku_id: abc}} 按原点分层")
     all_rows, detail_frames, interval_rows = [], [], []
-    cal_frames: list[pd.DataFrame] = []
-    last = {}
-    for origin in origins:
+    cal_frames: list[pd.DataFrame] = []  # 只装 selection 原点分数，test 永不入池
+    last_selection = {}
+    for origin_index, origin in enumerate(origins):
+        split = "test" if origin_index == len(origins) - 1 else "selection"
+        origin_date = sd.dates[origin]
         train_origins = _train_origins(origin, horizon, fc["min_history"], fc["train_origin_step"])
         Xtr, ytr, _ = build_samples(sd, train_origins, horizon)
         Xva, yva, meta = build_samples(sd, [origin], horizon)
         meta = meta.copy()
-        meta["abc"] = meta["sku_id"].map(abc_map).fillna("ALL")
+        meta["abc"] = meta["sku_id"].map(
+            _resolve_abc_map(abc_map, origin_index, origin_date)).fillna("ALL")
+        meta["split"] = split
+        meta["origin_date"] = str(origin_date.date())
         variant_models, preds = {}, {}
         for variant in variants:
             variant_models[variant] = fit_hgb_variant(Xtr, ytr, variant, max_iter=max_iter)
@@ -329,20 +487,23 @@ def rolling_validation(sd: SeriesData, cfg: dict, abc_map: dict[str, str],
         preds.update(baseline_forecasts(sd, origin, horizon))
         y_mat = sd.demand[:, origin + 1:origin + 1 + horizon]
 
-        # 分位数原始区间 + split conformal 校准（只用已实现实际值的更早原点分数）
+        # 分位数原始区间 + split conformal 校准。校准池只含更早 selection
+        # 原点分数，再按实际值日期 <= 当前原点过滤（时间分离硬约束）；
+        # test 原点的校准表因此只由 selection 分数拟合。
         q_models = {a: _hgb(loss="quantile", quantile=a, max_iter=q_iter).fit(Xtr, ytr)
                     for a in (0.1, 0.9)}
         p10_raw = np.clip(q_models[0.1].predict(Xva), 0, None)
         p90_raw = np.maximum(np.clip(q_models[0.9].predict(Xva), 0, None), p10_raw)
         cal = (pd.concat(cal_frames, ignore_index=True) if cal_frames
                else pd.DataFrame(columns=["abc", "horizon", "score", "date"]))
-        cal = cal[cal["date"] <= sd.dates[origin]]  # 校准集与评估集时间分离的硬约束
+        cal = cal[cal["date"] <= origin_date]
         corrections = fit_conformal_corrections(cal, alpha=alpha, min_calibration=min_cal)
         calibrated = len(cal) > 0
         p10, p90 = apply_conformal_corrections(p10_raw, p90_raw, meta["abc"].values,
                                                meta["horizon"].values, corrections)
         interval_rows.append({
-            "origin_date": str(sd.dates[origin].date()), "calibrated": calibrated,
+            "origin_date": str(origin_date.date()), "split": split,
+            "origin_index": origin_index, "calibrated": calibrated,
             "n_calibration": int(len(cal)),
             "coverage_raw": float(np.mean((yva >= p10_raw) & (yva <= p90_raw))),
             "coverage_calibrated": float(np.mean((yva >= p10) & (yva <= p90))) if calibrated else np.nan,
@@ -350,14 +511,19 @@ def rolling_validation(sd: SeriesData, cfg: dict, abc_map: dict[str, str],
             "width_calibrated": float(np.mean(p90 - p10)) if calibrated else np.nan,
             "nominal_coverage": 1 - alpha,
         })
-        # 本原点分数进入校准池，供更晚原点使用（自身不校准自身）
-        cal_frames.append(pd.DataFrame({
-            "abc": meta["abc"].values, "horizon": meta["horizon"].values,
-            "score": np.maximum(p10_raw - yva, yva - p90_raw), "date": meta["date"].values}))
+        if split == "selection":
+            # 本 selection 原点分数进入校准池，供更晚 selection 原点与
+            # test 原点使用（自身不校准自身）；test 分数不入池。
+            cal_frames.append(pd.DataFrame({
+                "abc": meta["abc"].values, "horizon": meta["horizon"].values,
+                "score": np.maximum(p10_raw - yva, yva - p90_raw), "date": meta["date"].values}))
+            last_selection = {"variant_models": variant_models, "Xva": Xva, "yva": yva,
+                              "meta": meta, "origin": origin}
 
         for name, p in preds.items():
             m = metrics(y_mat.ravel(), p.ravel())
-            all_rows.append({"origin_date": str(sd.dates[origin].date()), "model": name, **m})
+            all_rows.append({"origin_date": str(origin_date.date()), "split": split,
+                             "origin_index": origin_index, "model": name, **m})
             detail = meta.copy(); detail["model"] = name
             detail["actual"] = yva; detail["pred"] = p.T.ravel()
             if name in VARIANT_MODEL_NAMES.values():
@@ -368,26 +534,30 @@ def rolling_validation(sd: SeriesData, cfg: dict, abc_map: dict[str, str],
                 detail["p10_raw"] = detail["p90_raw"] = detail["p10"] = detail["p90"] = np.nan
                 detail["calibrated"] = False
             detail_frames.append(detail)
-        last = {"variant_models": variant_models, "Xva": Xva, "yva": yva, "meta": meta,
-                "origin": origin}
-        log.info("验证原点 %s 完成", sd.dates[origin].date())
+        log.info("验证原点 %s（%s）完成", origin_date.date(), split)
 
     by_origin = pd.DataFrame(all_rows)
-    summary = (by_origin.groupby("model")[["MAE", "RMSE", "WAPE", "Bias", "BiasPct"]].mean()
-               .sort_values("WAPE").reset_index())
-    best_model = summary.iloc[0]["model"]
+    selection_by_origin = by_origin[by_origin["split"] == "selection"].reset_index(drop=True)
+    test_by_origin = by_origin[by_origin["split"] == "test"].reset_index(drop=True)
+    # summary / best_model 只用 selection 原点（test 不参与排名选优）
+    selection_summary = (selection_by_origin
+                         .groupby("model")[["MAE", "RMSE", "WAPE", "Bias", "BiasPct"]].mean()
+                         .sort_values("WAPE").reset_index())
+    summary = selection_summary.copy()
+    best_model = selection_summary.iloc[0]["model"]
 
-    # 损失变体对比选优：selection_score = WAPE + |BiasPct| 最小者胜（并列保留 ensemble）。
-    # 只按 WAPE 选优的风险：绝对损失分量拉低中位数，WAPE 略优但系统性低估，
-    # 对补货是直接的库存偏差，故偏差与精度同权计入。
+    # 损失变体对比选优（只用 selection）：selection_score = WAPE + |BiasPct|
+    # 最小者胜（并列保留 ensemble）。只按 WAPE 选优的风险：绝对损失分量拉低
+    # 中位数，WAPE 略优但系统性低估，对补货是直接的库存偏差，故偏差与精度
+    # 同权计入。test 原点指标只报告、不参与此选择。
     variant_names = [VARIANT_MODEL_NAMES[v] for v in variants]
-    loss_comparison = (by_origin[by_origin["model"].isin(variant_names)]
+    loss_comparison = (selection_by_origin[selection_by_origin["model"].isin(variant_names)]
                        .groupby("model")[["MAE", "RMSE", "WAPE", "Bias", "BiasPct"]].mean()
                        .reset_index())
     loss_comparison["variant"] = loss_comparison["model"].map(
         {v: k for k, v in VARIANT_MODEL_NAMES.items()})
     loss_comparison["selection_score"] = loss_comparison["WAPE"] + loss_comparison["BiasPct"].abs()
-    loss_comparison["n_origins"] = len(origins)
+    loss_comparison["n_origins"] = len(selection_origins)
     loss_comparison = loss_comparison.sort_values(
         ["selection_score", "variant"],
         key=lambda s: s.map({"ensemble": 0, "poisson": 1}) if s.name == "variant" else s
@@ -397,87 +567,142 @@ def rolling_validation(sd: SeriesData, cfg: dict, abc_map: dict[str, str],
     loss_comparison = loss_comparison[["variant", "model", "MAE", "RMSE", "WAPE",
                                        "Bias", "BiasPct", "selection_score",
                                        "n_origins", "selected"]]
-    log.info("HGB 损失变体选优: %s（对比见 loss_comparison）", selected_variant)
+    log.info("HGB 损失变体选优（selection %d 原点）: %s（对比见 loss_comparison）",
+             len(selection_origins), selected_variant)
 
     detail = pd.concat(detail_frames, ignore_index=True)
-    by_abc_rows = []
-    for (model, abc), g in detail.groupby(["model", "abc"]):
-        by_abc_rows.append({"model": model, "abc": abc, "n": len(g),
-                            **metrics(g["actual"].values, g["pred"].values)})
-    by_abc = pd.DataFrame(by_abc_rows).sort_values(["model", "abc"]).reset_index(drop=True)
+    sel_detail_all = detail[detail["split"] == "selection"]
+    test_detail_all = detail[detail["split"] == "test"]
+    by_abc = _by_abc(sel_detail_all)
+    test_by_abc = _by_abc(test_detail_all)
+
+    # test 指标只报告：模型顺序与 selection_summary 对齐，不按 test 排名
+    model_order = {m: i for i, m in enumerate(selection_summary["model"])}
+    test_counts = test_detail_all.groupby("model").size()
+    test_summary = test_by_origin.copy()
+    test_summary["n"] = test_summary["model"].map(test_counts).astype(int)
+    test_summary = (test_summary
+                    .sort_values("model", key=lambda s: s.map(model_order))
+                    .reset_index(drop=True)
+                    [["model", "origin_date", "n", "MAE", "RMSE", "WAPE", "Bias", "BiasPct"]])
 
     interval_by_origin = pd.DataFrame(interval_rows)
-    sel_detail = detail[detail["model"] == VARIANT_MODEL_NAMES[selected_variant]]
-    interval_abc_rows = []
-    for abc, g in sel_detail.groupby("abc"):
-        gc = g[g["calibrated"]]
-        interval_abc_rows.append({
-            "abc": abc, "n": len(g),
-            "coverage_raw": float(np.mean((g["actual"] >= g["p10_raw"]) & (g["actual"] <= g["p90_raw"]))),
-            "coverage_calibrated": (float(np.mean((gc["actual"] >= gc["p10"]) & (gc["actual"] <= gc["p90"])))
-                                    if len(gc) else np.nan),
-            "width_raw": float(np.mean(g["p90_raw"] - g["p10_raw"])),
-            "width_calibrated": float(np.mean(gc["p90"] - gc["p10"])) if len(gc) else np.nan,
-            "nominal_coverage": 1 - alpha,
-        })
-    interval_by_abc = pd.DataFrame(interval_abc_rows)
-    coverage_raw = float(np.mean((sel_detail["actual"] >= sel_detail["p10_raw"])
-                                 & (sel_detail["actual"] <= sel_detail["p90_raw"])))
-    cal_detail = sel_detail[sel_detail["calibrated"]]
-    coverage_cal = (float(np.mean((cal_detail["actual"] >= cal_detail["p10"])
-                                  & (cal_detail["actual"] <= cal_detail["p90"])))
-                    if len(cal_detail) else float("nan"))
+    sel_detail = sel_detail_all[sel_detail_all["model"] == VARIANT_MODEL_NAMES[selected_variant]]
+    test_detail = test_detail_all[test_detail_all["model"] == VARIANT_MODEL_NAMES[selected_variant]]
+    interval_by_abc = _interval_by_abc(sel_detail, alpha)
+    test_interval_by_abc = _interval_by_abc(test_detail, alpha)
+    selection_interval = _interval_summary(
+        sel_detail, interval_by_origin[interval_by_origin["split"] == "selection"],
+        alpha, "selection", selection_dates)
+    test_interval = _interval_summary(
+        test_detail, interval_by_origin[interval_by_origin["split"] == "test"],
+        alpha, "test", [test_date])
+    test_interval["origin_date"] = test_date
+    # test 校准样本数：只来自 selection 原点且实际值日期 <= test 原点
+    test_interval["n_calibration"] = int(
+        interval_by_origin.loc[interval_by_origin["split"] == "test", "n_calibration"].iloc[0])
+    coverage_raw = selection_interval["coverage_raw"]
+    coverage_cal = selection_interval["coverage_calibrated"]
 
-    # 选中变体的样本外残差标准差（供库存安全库存 sigma_d 使用）
+    # 选中变体的样本外残差标准差（只用 selection，供库存安全库存 sigma_d）
     resid = sel_detail.assign(residual=sel_detail["actual"] - sel_detail["pred"])
     residual_sigma = (resid.groupby(["sku_id", "warehouse"])["residual"]
                       .agg(residual_sigma="std", residual_bias="mean", residual_n="size")
                       .reset_index())
     residual_sigma["residual_sigma"] = residual_sigma["residual_sigma"].fillna(0.0)
 
-    # 全部验证分数拟合的校正表，供 final_forecast 校准未来区间
+    # 校正表只由全部 selection 原点分数拟合，供 final_forecast 校准未来
+    # 区间；test 分数不参与（否则未来区间的校准口径会被 test 污染，
+    # 且 test 覆盖率的「纯测试」语义被破坏）。
     all_cal = pd.concat(cal_frames, ignore_index=True) if cal_frames else pd.DataFrame(
         columns=["abc", "horizon", "score", "date"])
     conformal_corrections = fit_conformal_corrections(all_cal, alpha=alpha, min_calibration=min_cal)
 
-    rep_model = last["variant_models"][selected_variant]
+    # 特征重要性用最后一个 selection 原点的模型与数据，不用 test
+    rep_model = last_selection["variant_models"][selected_variant]
     if selected_variant == "ensemble":
         rep_model = rep_model[0]  # 特征重要性以平方损失模型为代表
     rng = np.random.default_rng(cfg["seed"])
-    idx = rng.choice(len(last["Xva"]), size=min(3000, len(last["Xva"])), replace=False)
-    perm = permutation_importance(rep_model, last["Xva"][idx], last["yva"][idx],
-                                  n_repeats=3, random_state=cfg["seed"], scoring="neg_mean_absolute_error")
+    idx = rng.choice(len(last_selection["Xva"]),
+                     size=min(3000, len(last_selection["Xva"])), replace=False)
+    perm = permutation_importance(rep_model, last_selection["Xva"][idx],
+                                  last_selection["yva"][idx],
+                                  n_repeats=3, random_state=cfg["seed"],
+                                  scoring="neg_mean_absolute_error")
     importance = (pd.DataFrame({"feature": FEATURE_NAMES, "importance": perm.importances_mean})
                   .sort_values("importance", ascending=False).reset_index(drop=True))
 
-    return {"summary": summary, "by_origin": by_origin, "by_abc": by_abc,
+    validation_protocol = {
+        "protocol": "selection_then_held_out_test",
+        "n_origins": len(origins),
+        "n_selection_origins": len(selection_origins),
+        "n_test_origins": 1,
+        "selection_origins": selection_dates,
+        "test_origin": test_date,
+        "test_origins": [test_date],
+        "selection_origin_indices": [int(o) for o in selection_origins],
+        "test_origin_index": int(test_origin),
+        "selection_purpose": "选优（Poisson vs ensemble、best_model）、conformal 校准、"
+                             "residual_sigma、特征重要性",
+        "test_purpose": "纯测试评估，只报告指标；不参与选优、conformal 校准、"
+                        "residual_sigma 与特征重要性",
+        "horizon": horizon,
+        "conformal_alpha": alpha,
+        "nominal_coverage": 1 - alpha,
+        "abc_map_mode": abc_mode,
+        "abc_map_note": ("legacy_dict：所有原点共用同一分层，调用方须保证口径，"
+                         "全期分层即验证期泄漏"
+                         if abc_mode == "legacy_dict" else
+                         "按原点解析分层，调用方须保证每个原点只用该原点及以前数据计算"),
+    }
+
+    return {"summary": summary, "selection_summary": selection_summary,
+            "test_summary": test_summary,
+            "by_origin": by_origin, "selection_by_origin": selection_by_origin,
+            "test_by_origin": test_by_origin,
+            "by_abc": by_abc, "test_by_abc": test_by_abc,
             "best_model": best_model,
-            "interval_coverage_p10_p90": coverage_cal if len(cal_detail) else coverage_raw,
+            "interval_coverage_p10_p90": (coverage_cal
+                                          if selection_interval["n_calibrated"] else coverage_raw),
             "interval_coverage_raw": coverage_raw,
             "interval_coverage_calibrated": coverage_cal,
+            "selection_interval": selection_interval,
+            "test_interval": test_interval,
             "importance": importance, "detail": detail,
             "loss_comparison": loss_comparison,
             "selected_hgb_variant": selected_variant,
             "interval_by_origin": interval_by_origin,
             "interval_by_abc": interval_by_abc,
+            "selection_interval_by_abc": interval_by_abc.copy(),
+            "test_interval_by_abc": test_interval_by_abc,
             "conformal_corrections": conformal_corrections,
+            "conformal_calibration_origins": selection_dates,
+            "conformal_n_calibration": int(len(all_cal)),
             "residual_sigma": residual_sigma,
-            "validation_origins": [str(sd.dates[o].date()) for o in origins]}
+            "validation_protocol": validation_protocol,
+            "selection_origins": selection_dates,
+            "test_origin": test_date,
+            "validation_origins": selection_dates + [test_date]}
 
 
 def final_forecast(sd: SeriesData, cfg: dict, hgb_variant: str | None = None,
                    conformal_corrections: pd.DataFrame | None = None,
-                   abc_map: dict[str, str] | None = None) -> pd.DataFrame:
+                   abc_map=None) -> pd.DataFrame:
     """全量训练 HGB 点预测 + P10/P90，预测未来 horizon 天。
 
     训练原点与未来促销代理均按可用历史自适应，不假设 n_days 下限：
     历史 >= 365+horizon 天时促销计划用去年同期代理；更短时用最近 horizon
     天的促销形态代理；历史不足 horizon 天时促销置 0。
-    hgb_variant：rolling_validation 选出的变体（None 时读 cfg
-    forecast.hgb_variant，再缺省 ensemble，保持旧调用兼容）。
-    conformal_corrections：rolling_validation 返回的校正表，传入则
-    p10/p90 为校准后区间（abc_map 提供 ABC 分组，缺省用 ALL 兜底行）；
-    不传则为原始分位数区间。输出含 interval_calibrated 列标注口径。
+    hgb_variant：rolling_validation 在 selection 原点选出的变体（None 时
+    读 cfg forecast.hgb_variant，再缺省 ensemble，保持旧调用兼容）。
+    conformal_corrections：rolling_validation 返回的校正表（只由 selection
+    原点分数拟合，不含 test 分数；调用方不要另行用 test 分数拟合传入），
+    传入则 p10/p90 为校准后区间，不传则为原始分位数区间。输出含
+    interval_calibrated 列标注口径。
+    abc_map：与 rolling_validation 相同的三种形态（见 _resolve_abc_map）；
+    最终原点为历史最后一天，用截至最终原点的全历史分层合法。callable
+    形态以 abc_map(None, 最终原点日期) 调用；{原点日期: {...}} 形态须含
+    最终原点日期键；{sku_id: abc} 旧形态直接使用。缺省用 ALL 兜底行。
     """
     fc = cfg["forecast"]; horizon = fc["horizon"]
     variant = hgb_variant or fc.get("hgb_variant", "ensemble")
@@ -504,8 +729,8 @@ def final_forecast(sd: SeriesData, cfg: dict, hgb_variant: str | None = None,
     meta["p90"] = np.maximum(meta["p90"], meta["p10"])
     calibrated = conformal_corrections is not None and len(conformal_corrections) > 0
     if calibrated:
-        abc = (meta["sku_id"].map(abc_map).fillna("ALL").values if abc_map
-               else np.full(len(meta), "ALL"))
+        origin_abc = _resolve_abc_map(abc_map, None, sd.dates[-1])
+        abc = meta["sku_id"].map(origin_abc).fillna("ALL").values
         meta["p10"], meta["p90"] = apply_conformal_corrections(
             meta["p10"].values, meta["p90"].values, abc, meta["horizon"].values,
             conformal_corrections)

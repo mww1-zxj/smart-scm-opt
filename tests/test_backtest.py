@@ -8,8 +8,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.backtest import (SCENARIOS, STRATEGIES, STRATEGY_HGB, STRATEGY_HIST,
-                          _LeadEstimator, _build_meta, _derive_abc, _simulate,
+from src.backtest import (METRIC_COLS, SCENARIOS, STRATEGIES, STRATEGY_FIXED,
+                          STRATEGY_HGB, STRATEGY_HIST, _LeadEstimator,
+                          _build_meta, _derive_abc, _mu_from_pred, _residual_sigma,
+                          _simulate,
                           run_backtest)
 from src.models import SeriesData
 
@@ -67,13 +69,18 @@ def test_three_strategies_columns_and_reps_from_cfg(data):
     sd, skus, suppliers, cfg = data
     out = run_backtest(sd, skus, suppliers, cfg)  # 任务签名 (sd, skus, suppliers, cfg)
     assert list(out.columns) == ["scenario", "strategy", "fill_rate",
+                                 "fill_rate_a", "fill_rate_value",
                                  "stockout_series_days", "avg_inventory",
                                  "turnover_days", "obsolete_share",
                                  "lost_sales", "orders"]
+    assert METRIC_COLS == list(out.columns[2:])
     assert len(out) == len(SCENARIOS) * len(STRATEGIES) == 12
     assert set(out["strategy"]) == set(STRATEGIES)
     assert set(out["scenario"]) == set(SCENARIOS)
     assert out["fill_rate"].between(0, 1).all()
+    # A 类 / 金额加权满足率：三策略 x 四情景每行都有且在 [0,1]
+    assert out["fill_rate_a"].between(0, 1).all()
+    assert out["fill_rate_value"].between(0, 1).all()
     assert (out["avg_inventory"] > 0).all()
 
 
@@ -159,3 +166,116 @@ def test_scenario_demand_window_updates(data):
     np.testing.assert_allclose(at28["mu"], (62 * 10 + 28 * 30) / 90, rtol=1e-9)
     # t=0 尚无已实现需求，mu 纯历史
     np.testing.assert_allclose(dec[0]["mu"], 10.0, rtol=1e-9)
+
+
+def test_abc_only_pre_backtest_history(data):
+    """ABC 泄漏修复：分档只用 demand[:, :START]；篡改回测期需求不改变
+    分档与首日决策，run_backtest 传入错误 abc_xyz 也不影响结果。"""
+    sd, skus, suppliers, cfg = data
+    abc_base = _derive_abc(sd, skus, start=0, end=START)
+    sd_tampered = copy.copy(sd)
+    sd_tampered.demand = sd.demand.copy()
+    sd_tampered.demand[:, START:] = 99999.0  # 回测期需求全篡改
+    abc_tamp = _derive_abc(sd_tampered, skus, start=0, end=START)
+    pd.testing.assert_frame_equal(
+        abc_base.sort_values("sku_id").reset_index(drop=True),
+        abc_tamp.sort_values("sku_id").reset_index(drop=True))
+    # 年化口径：annual_value = 窗口需求金额 x 365 / 窗口天数
+    cost = skus.set_index("sku_id")["unit_cost"]
+    expect = (pd.Series(sd.demand[:, :START].sum(1))
+              .groupby(sd.series["sku_id"].values).sum() * cost * 365.0 / START)
+    got = abc_base.set_index("sku_id")["annual_value"]
+    np.testing.assert_allclose(got.loc[expect.index], expect)
+
+    # 首日决策不变（同一已实现需求、同一随机流）
+    demand = np.full((len(sd.series), BACKTEST_DAYS), 15.0)
+    decs = []
+    for sd_x, abc_x in [(sd, abc_base), (sd_tampered, abc_tamp)]:
+        meta = _build_meta(sd_x, skus, suppliers, abc_x)
+        _, dec = _simulate(sd_x, meta, cfg, SCENARIOS["基准"], STRATEGY_HIST,
+                           np.random.default_rng(5), demand_override=demand,
+                           return_decisions=True)
+        decs.append(dec[0])
+    for key in ["target", "qty", "mu", "sigma"]:
+        np.testing.assert_allclose(decs[0][key], decs[1][key], rtol=0, atol=1e-9)
+
+    # run_backtest 硬保证：传入全错的 abc_xyz 与不传结果完全一致
+    cfg1 = copy.deepcopy(cfg)
+    cfg1["inventory"]["monte_carlo_reps"] = 1
+    wrong = abc_base.copy()
+    wrong["abc"] = "C"  # 全错分档
+    out_none = run_backtest(sd, skus, suppliers, cfg1)
+    out_wrong = run_backtest(sd, skus, suppliers, wrong, cfg1)
+    pd.testing.assert_frame_equal(out_none, out_wrong)
+
+
+def test_mu_from_pred_exact_fractional_days():
+    """HGB mu 精确分数天口径：demand_LR 逐日求和 + 分数天插值。"""
+    pred = np.array([[10.0, 20.0, 30.0, 40.0, 50.0]])
+    # L=1.5, R=1 -> L+R=2.5 天：10+20+0.5*30=45，mu=18
+    # （旧 ceil 口径取前 3 天均值 =20，不一致）
+    np.testing.assert_allclose(_mu_from_pred(pred, np.array([1.5]), 1), [18.0])
+    # 整数天：L=2, R=1 -> (10+20+30)/3=20
+    np.testing.assert_allclose(_mu_from_pred(pred, np.array([2.0]), 1), [20.0])
+    # 恒定预测时与旧口径一致：mu 恒等于该常数
+    flat = np.full((2, 30), 12.0)
+    np.testing.assert_allclose(
+        _mu_from_pred(flat, np.array([4.3, 10.9]), 7), [12.0, 12.0])
+    # L+R 超出 horizon：超出部分按最后一步外推，不截断
+    # L=6.5, R=1 -> 7.5 天：sum(pred)=150 + 2.5*50=275，mu=275/7.5
+    np.testing.assert_allclose(
+        _mu_from_pred(pred, np.array([6.5]), 1), [275.0 / 7.5])
+    # mu*(L+R) 恰等于累计需求（target 的 mu 分量口径）
+    mu = _mu_from_pred(pred, np.array([1.5]), 1)
+    np.testing.assert_allclose(mu * 2.5, [45.0])
+
+
+def test_decision_diagnostics_and_new_metrics(data):
+    """决策日志诊断字段齐全且可分解 target；新满足率指标口径正确。"""
+    sd, skus, suppliers, cfg = data
+    meta = _build_meta(sd, skus, suppliers,
+                       _derive_abc(sd, skus, start=0, end=START))
+    demand = np.full((len(sd.series), BACKTEST_DAYS), 15.0)
+    for policy in [STRATEGY_FIXED, STRATEGY_HIST, STRATEGY_HGB]:
+        metrics, dec = _simulate(sd, meta, cfg, SCENARIOS["基准"], policy,
+                                 np.random.default_rng(5),
+                                 demand_override=demand, return_decisions=True)
+        for key in ["fill_rate", "fill_rate_a", "fill_rate_value"]:
+            assert 0.0 <= metrics[key] <= 1.0, (policy, key)
+        d0 = dec[0]
+        for key in ["mu_hist", "sigma_hist", "safety_stock", "mu_component",
+                    "position", "stock", "in_pipeline"]:
+            assert key in d0 and d0[key].shape == (len(sd.series),), (policy, key)
+        np.testing.assert_allclose(
+            d0["mu_component"] + d0["safety_stock"], d0["target"], rtol=1e-9)
+        np.testing.assert_allclose(
+            d0["stock"] + d0["in_pipeline"], d0["position"], rtol=1e-9)
+        if policy == STRATEGY_FIXED:
+            np.testing.assert_allclose(d0["safety_stock"], 0.0)
+        else:
+            np.testing.assert_allclose(
+                d0["mu_component"],
+                d0["mu"] * (d0["lead_est_mean"] + 7), rtol=1e-9)
+    # 金额加权/A 类口径：库存无限时三者均为 1
+    m = _simulate(sd, meta, cfg, SCENARIOS["基准"], STRATEGY_HIST,
+                  np.random.default_rng(5), demand_override=demand,
+                  initial_stock=np.full(len(sd.series), 1e9))
+    assert m["fill_rate"] == m["fill_rate_a"] == m["fill_rate_value"] == 1.0
+
+
+def test_residual_sigma_shrinkage_is_scale_relative_not_pooled_absolute():
+    """残差 sigma 收缩先验须按序列量级缩放，不得用跨序列池化绝对值。
+
+    构造低量级序列（均值10、残差sigma约2）与高量级序列（均值200、
+    残差sigma约40）：池化绝对 sigma 约28，旧口径会把低量级序列 sigma
+    抬到约17（地板效应）；相对量级收缩后应仍在个位数。
+    """
+    rng = np.random.default_rng(0)
+    horizon = 18
+    actual = np.column_stack([np.full(horizon, 10.0), np.full(horizon, 200.0)])
+    resid = np.column_stack([rng.normal(0, 2, horizon), rng.normal(0, 40, horizon)])
+    sigma = _residual_sigma(resid, actual)
+    assert sigma[0] < 5.0, sigma
+    assert sigma[1] > 20.0, sigma
+    # 同相对波动时 sigma 应近似同比例（20 倍量级 -> 约 20 倍 sigma）
+    assert 8 < sigma[1] / sigma[0] < 40

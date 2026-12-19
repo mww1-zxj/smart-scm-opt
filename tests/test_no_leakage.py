@@ -3,6 +3,10 @@
 方法：篡改原点之后的需求（放大 100 倍），原点特征、基线预测、训练样本
 与模型预测必须逐值不变；conformal 校准集只含评估原点当日及以前已实现
 的实际值（原点间隔小于预测窗时也成立）。
+验证协议：前 n-1 个原点选优/校准、最后 1 个纯测试——篡改 test 原点
+实际需求，selected variant / loss_comparison / conformal_corrections /
+residual_sigma / selection 指标逐值不变，只有 test 指标变化；test 区间
+校准样本只来自 selection 原点。
 """
 import copy
 
@@ -77,5 +81,55 @@ def test_conformal_calibration_time_separated_even_when_origins_overlap():
     abc_map = {f"SKU-{i:03d}": "B" for i in range(4)}
     val = rolling_validation(sd, cfg, abc_map, variants=("ensemble",))
     ibo = val["interval_by_origin"]
+    # 第 1 原点 selection、第 2 原点 test；test 校准集只含 selection 分数中
+    # 实际值日期 <= test 原点的部分（15 天 x 8 条序列）
+    assert list(ibo["split"]) == ["selection", "test"]
     assert ibo["n_calibration"].iloc[0] == 0
-    assert ibo["n_calibration"].iloc[1] == 15 * 8  # 15 天 x 8 条序列
+    assert ibo["n_calibration"].iloc[1] == 15 * 8
+    assert val["test_interval"]["n_calibration"] == 15 * 8
+    # 传给 final_forecast 的校正表用全部 selection 分数（30 天 x 8），不含 test
+    assert val["conformal_n_calibration"] == 30 * 8
+
+
+def test_tampering_test_origin_does_not_change_selection_or_calibration():
+    # 5 原点协议（前 4 selection 选优/校准，第 5 纯 test）：篡改第 5 原点
+    # 实际需求，选优/校准/残差/selection 指标逐值不变，test 指标必须变。
+    sd = _sd(n_days=400, n_sku=3)  # 6 条序列，每原点 180 个样本
+    cfg = {"seed": 7, "forecast": {"horizon": 30, "min_history": 90,
+                                   "train_origin_step": 21,
+                                   "validation_origins_offset": [150, 120, 90, 60, 30],
+                                   "hgb_max_iter": 15, "hgb_quantile_max_iter": 15,
+                                   "conformal_alpha": 0.2,
+                                   "conformal_min_calibration": 50}}
+    abc_map = {f"SKU-{i:03d}": "ABC"[i % 3] for i in range(3)}
+    val = rolling_validation(sd, cfg, abc_map)
+    proto = val["validation_protocol"]
+    assert proto["n_selection_origins"] == 4 and proto["n_test_origins"] == 1
+    assert list(val["loss_comparison"]["n_origins"]) == [4, 4]
+    # 校准样本来源：selection 顺序校准 0/180/360/540，test 只用前 4 原点 720
+    ibo = val["interval_by_origin"]
+    assert list(ibo["split"]) == ["selection"] * 4 + ["test"]
+    assert list(ibo["n_calibration"]) == [0, 180, 360, 540, 720]
+    assert val["test_interval"]["n_calibration"] == 720
+    assert val["conformal_n_calibration"] == 720  # 不含 test 的 180 条
+    assert val["conformal_calibration_origins"] == val["selection_origins"]
+    assert 0 <= val["selection_interval"]["coverage_calibrated"] <= 1
+    assert 0 <= val["test_interval"]["coverage_calibrated"] <= 1
+
+    sd2 = _tampered_after(sd, proto["test_origin_index"])
+    val2 = rolling_validation(sd2, cfg, abc_map)
+    # 选优/校准/残差/selection 指标/重要性逐值不变
+    assert val2["selected_hgb_variant"] == val["selected_hgb_variant"]
+    assert val2["best_model"] == val["best_model"]
+    for key in ("loss_comparison", "selection_summary", "summary", "by_abc",
+                "interval_by_abc", "conformal_corrections", "residual_sigma",
+                "importance"):
+        pd.testing.assert_frame_equal(val2[key], val[key], obj=key)
+    assert val2["selection_interval"] == val["selection_interval"]
+    assert val2["interval_coverage_calibrated"] == val["interval_coverage_calibrated"]
+    assert val2["conformal_n_calibration"] == val["conformal_n_calibration"]
+    # test 指标确实被篡改影响（测试有效性），且 test 区间宽度/校准量不变
+    assert (val2["test_summary"]["MAE"] > val["test_summary"]["MAE"]).all()
+    assert val2["test_interval"]["coverage_calibrated"] < val["test_interval"]["coverage_calibrated"]
+    assert val2["test_interval"]["n_calibration"] == 720
+    assert val2["test_interval"]["width_calibrated"] == val["test_interval"]["width_calibrated"]

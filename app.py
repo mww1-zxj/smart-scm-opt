@@ -19,8 +19,8 @@ plan = pd.read_csv(ROOT / "outputs" / "replenishment_plan.csv")
 forecast = pd.read_csv(ROOT / "outputs" / "forecast_30d.csv", parse_dates=["date"])
 
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("最优模型 WAPE", f"{metrics['best_wape'] * 100:.1f}%", metrics["best_model"])
-c2.metric("P10–P90 覆盖率", f"{metrics['interval_coverage'] * 100:.0f}%")
+c1.metric("选优集最优 WAPE（前4原点）", f"{metrics['best_wape'] * 100:.1f}%", metrics["best_model"])
+c2.metric("P10–P90 校准覆盖率（选优集）", f"{metrics['interval_coverage'] * 100:.0f}%")
 c3.metric("高缺货风险", f"{metrics['high_risk_count']} 条")
 c4.metric("呆滞预警", f"{metrics['obsolete_count']} 条")
 
@@ -40,4 +40,4 @@ with tab2:
                        "stockout_risk", "warning", "reason"]], use_container_width=True)
 with tab3:
     st.dataframe(pd.DataFrame(metrics["model_summary"]), use_container_width=True)
-    st.caption("3 个滚动原点 × 30 天验证，训练目标日严格不晚于原点，无时间泄漏。")
+    st.caption("前 4 个滚动原点选优/校准，第 5 个原点为纯测试集；训练目标日严格不晚于原点，无时间泄漏。")

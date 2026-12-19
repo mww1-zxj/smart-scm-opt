@@ -85,23 +85,37 @@ def main() -> None:
     abc_xyz = classify_abc_xyz(sales, skus)
     abc_xyz.to_csv(ROOT / "outputs" / "abc_xyz.csv", index=False)
 
-    log.info("[3/7] 预测滚动验证（多模型 x 5原点覆盖四季）")
+    log.info("[3/7] 预测验证（前4原点选优/校准，第5原点纯测试）")
     sd = SeriesData(sales, skus)
-    val = rolling_validation(sd, cfg, dict(zip(abc_xyz.sku_id, abc_xyz.abc)))
+    _abc_cache: dict[str, dict[str, str]] = {}
+
+    def abc_as_of(origin_index, origin_date):
+        """ABC 分层只用原点当日及以前数据（验证/校准分组防全期泄漏）。"""
+        key = str(pd.Timestamp(origin_date).date())
+        if key not in _abc_cache:
+            a = classify_abc_xyz(sales[sales["date"] <= origin_date], skus)
+            _abc_cache[key] = dict(zip(a.sku_id, a.abc))
+        return _abc_cache[key]
+
+    val = rolling_validation(sd, cfg, abc_as_of)
     val["summary"].to_csv(ROOT / "outputs" / "model_comparison.csv", index=False)
+    val["test_summary"].to_csv(ROOT / "outputs" / "model_test_comparison.csv", index=False)
     val["by_origin"].to_csv(ROOT / "outputs" / "model_by_origin.csv", index=False)
     val["by_abc"].to_csv(ROOT / "outputs" / "model_by_abc.csv", index=False)
+    val["test_by_abc"].to_csv(ROOT / "outputs" / "model_test_by_abc.csv", index=False)
     val["importance"].to_csv(ROOT / "outputs" / "feature_importance.csv", index=False)
     val["loss_comparison"].to_csv(ROOT / "outputs" / "loss_comparison.csv", index=False)
     val["interval_by_origin"].to_csv(ROOT / "outputs" / "interval_by_origin.csv", index=False)
     val["interval_by_abc"].to_csv(ROOT / "outputs" / "interval_by_abc.csv", index=False)
+    val["test_interval_by_abc"].to_csv(ROOT / "outputs" / "interval_test_by_abc.csv", index=False)
     val["residual_sigma"].to_csv(ROOT / "outputs" / "residual_sigma.csv", index=False)
+    log.info("选优原点 %s；纯测试原点 %s；部署变体 %s",
+             val["selection_origins"], val["test_origin"], val["selected_hgb_variant"])
 
     log.info("[4/7] 未来30天预测（点预测+P10/P90）")
-    abc_map = dict(zip(abc_xyz.sku_id, abc_xyz.abc))
     forecast = final_forecast(sd, cfg, hgb_variant=val["selected_hgb_variant"],
                               conformal_corrections=val["conformal_corrections"],
-                              abc_map=abc_map)
+                              abc_map=abc_as_of)
     quality["forecast"] = check_forecast(forecast, cfg)
     assert quality["forecast"]["通过"], quality
     forecast.to_csv(ROOT / "outputs" / "forecast_30d.csv", index=False)
@@ -113,7 +127,8 @@ def main() -> None:
     plan.to_csv(ROOT / "outputs" / "replenishment_plan.csv", index=False)
 
     log.info("[6/7] 策略回测 + 蒙特卡洛多情景")
-    backtest = run_backtest(sd, skus, suppliers, abc_xyz, cfg, sales=sales)
+    # 回测 ABC 由 run_backtest 内部只用回测前历史重算（不传全期 abc_xyz）
+    backtest = run_backtest(sd, skus, suppliers, cfg, sales=sales)
     backtest.to_csv(ROOT / "outputs" / "backtest_scenarios.csv", index=False)
 
     log.info("[7/7] 归因示例 + 微调指令数据 + 看板 + 图表")
@@ -173,8 +188,19 @@ def main() -> None:
             "fix_fill": float(base.loc["固定21天", "fill_rate"]),
             "fix_inv": float(base.loc["固定21天", "avg_inventory"]),
             "fix_turn": float(base.loc["固定21天", "turnover_days"]),
+            "opt_fill_a": float(base.loc["HGB滚动预测+优化策略", "fill_rate_a"]),
+            "hist_fill_a": float(base.loc["历史均值+优化策略", "fill_rate_a"]),
+            "fix_fill_a": float(base.loc["固定21天", "fill_rate_a"]),
+            "opt_fill_value": float(base.loc["HGB滚动预测+优化策略", "fill_rate_value"]),
+            "hist_fill_value": float(base.loc["历史均值+优化策略", "fill_rate_value"]),
+            "fix_fill_value": float(base.loc["固定21天", "fill_rate_value"]),
         },
         "selected_hgb_variant": val["selected_hgb_variant"],
+        "validation_protocol": val["validation_protocol"],
+        "selection_model_summary": val["selection_summary"].round(4).to_dict("records"),
+        "test_model_summary": val["test_summary"].round(4).to_dict("records"),
+        "selection_interval": val["selection_interval"],
+        "test_interval": val["test_interval"],
         "loss_comparison": val["loss_comparison"].round(4).to_dict("records"),
         "interval_coverage_raw": round(val["interval_coverage_raw"], 4),
         "interval_coverage_calibrated": round(val["interval_coverage_calibrated"], 4),
@@ -192,7 +218,7 @@ def main() -> None:
     fig, ax = plt.subplots(figsize=(8, 4.2))
     s = val["summary"]
     ax.barh(s["model"], s["WAPE"] * 100, color=["#2563eb" if m == val["best_model"] else "#94a3b8" for m in s["model"]])
-    ax.set_xlabel("WAPE %（滚动验证均值，越小越好）"); ax.set_title("模型对比：5原点×30天滚动验证覆盖四季（仿真数据）")
+    ax.set_xlabel("WAPE %（前4选优原点均值，越小越好）"); ax.set_title("模型对比：前4原点选优（第5原点纯测试，仿真数据）")
     for i, v in enumerate(s["WAPE"] * 100):
         ax.text(v + 0.3, i, f"{v:.1f}%", va="center")
     save_chart(fig, "model_comparison.png")

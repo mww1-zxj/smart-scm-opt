@@ -5,99 +5,273 @@
   "n_series": 240,
   "n_days": 730,
   "best_model": "梯度提升HGB",
-  "best_wape": 0.43100219091239333,
+  "best_wape": 0.43315992353188465,
   "model_summary": [
     {
       "model": "梯度提升HGB",
-      "MAE": 22.9969,
-      "RMSE": 44.5614,
-      "WAPE": 0.431,
-      "Bias": -3.6806,
-      "BiasPct": -0.069
+      "MAE": 22.837,
+      "RMSE": 44.4026,
+      "WAPE": 0.4332,
+      "Bias": -3.3448,
+      "BiasPct": -0.0635
     },
     {
       "model": "梯度提升HGB-Poisson",
-      "MAE": 23.4176,
-      "RMSE": 44.1501,
-      "WAPE": 0.439,
-      "Bias": -0.3134,
-      "BiasPct": -0.0058
+      "MAE": 23.1893,
+      "RMSE": 43.9683,
+      "WAPE": 0.44,
+      "Bias": -0.5233,
+      "BiasPct": -0.0098
     },
     {
       "model": "移动平均MA28",
-      "MAE": 25.4083,
-      "RMSE": 47.2447,
-      "WAPE": 0.4762,
-      "Bias": 0.2001,
-      "BiasPct": 0.005
+      "MAE": 25.1053,
+      "RMSE": 46.9684,
+      "WAPE": 0.4763,
+      "Bias": -0.1765,
+      "BiasPct": -0.0014
     },
     {
       "model": "指数平滑SES",
-      "MAE": 25.5158,
-      "RMSE": 48.0787,
-      "WAPE": 0.4782,
-      "Bias": -0.3929,
-      "BiasPct": -0.0057
+      "MAE": 25.2295,
+      "RMSE": 48.1201,
+      "WAPE": 0.4786,
+      "Bias": -0.741,
+      "BiasPct": -0.0116
     },
     {
       "model": "季节朴素",
-      "MAE": 32.5728,
-      "RMSE": 63.2847,
-      "WAPE": 0.6104,
-      "Bias": -0.3751,
-      "BiasPct": -0.0053
+      "MAE": 32.1618,
+      "RMSE": 63.2864,
+      "WAPE": 0.61,
+      "Bias": -0.7203,
+      "BiasPct": -0.0112
     }
   ],
-  "interval_coverage": 0.8025,
+  "interval_coverage": 0.7977,
   "high_risk_count": 0,
   "obsolete_count": 8,
-  "suggested_order_value": 347496.78,
+  "suggested_order_value": 349135.32,
   "mc_reps": 20,
   "backtest_base": {
     "opt_fill": 0.9412,
-    "opt_inv": 2766577.7014,
-    "opt_turn": 15.3544,
-    "hist_fill": 0.9412,
-    "hist_inv": 2528157.4068,
-    "hist_turn": 14.079,
+    "opt_inv": 2561707.0444,
+    "opt_turn": 14.2758,
+    "hist_fill": 0.941,
+    "hist_inv": 2527495.571,
+    "hist_turn": 14.0768,
     "fix_fill": 0.9489,
     "fix_inv": 2837230.0998,
-    "fix_turn": 15.742
+    "fix_turn": 15.742,
+    "opt_fill_a": 0.9439,
+    "hist_fill_a": 0.9442,
+    "fix_fill_a": 0.9424,
+    "opt_fill_value": 0.9559,
+    "hist_fill_value": 0.9564,
+    "fix_fill_value": 0.9601
   },
   "selected_hgb_variant": "poisson",
+  "validation_protocol": {
+    "protocol": "selection_then_held_out_test",
+    "n_origins": 5,
+    "n_selection_origins": 4,
+    "n_test_origins": 1,
+    "selection_origins": [
+      "2025-12-31",
+      "2026-03-31",
+      "2026-06-29",
+      "2026-09-27"
+    ],
+    "test_origin": "2026-12-01",
+    "test_origins": [
+      "2026-12-01"
+    ],
+    "selection_origin_indices": [
+      364,
+      454,
+      544,
+      634
+    ],
+    "test_origin_index": 699,
+    "selection_purpose": "选优（Poisson vs ensemble、best_model）、conformal 校准、residual_sigma、特征重要性",
+    "test_purpose": "纯测试评估，只报告指标；不参与选优、conformal 校准、residual_sigma 与特征重要性",
+    "horizon": 30,
+    "conformal_alpha": 0.2,
+    "nominal_coverage": 0.8,
+    "abc_map_mode": "callable",
+    "abc_map_note": "按原点解析分层，调用方须保证每个原点只用该原点及以前数据计算"
+  },
+  "selection_model_summary": [
+    {
+      "model": "梯度提升HGB",
+      "MAE": 22.837,
+      "RMSE": 44.4026,
+      "WAPE": 0.4332,
+      "Bias": -3.3448,
+      "BiasPct": -0.0635
+    },
+    {
+      "model": "梯度提升HGB-Poisson",
+      "MAE": 23.1893,
+      "RMSE": 43.9683,
+      "WAPE": 0.44,
+      "Bias": -0.5233,
+      "BiasPct": -0.0098
+    },
+    {
+      "model": "移动平均MA28",
+      "MAE": 25.1053,
+      "RMSE": 46.9684,
+      "WAPE": 0.4763,
+      "Bias": -0.1765,
+      "BiasPct": -0.0014
+    },
+    {
+      "model": "指数平滑SES",
+      "MAE": 25.2295,
+      "RMSE": 48.1201,
+      "WAPE": 0.4786,
+      "Bias": -0.741,
+      "BiasPct": -0.0116
+    },
+    {
+      "model": "季节朴素",
+      "MAE": 32.1618,
+      "RMSE": 63.2864,
+      "WAPE": 0.61,
+      "Bias": -0.7203,
+      "BiasPct": -0.0112
+    }
+  ],
+  "test_model_summary": [
+    {
+      "model": "梯度提升HGB",
+      "origin_date": "2026-12-01",
+      "n": 7200,
+      "MAE": 23.5591,
+      "RMSE": 45.0456,
+      "WAPE": 0.4213,
+      "Bias": -4.7257,
+      "BiasPct": -0.0845
+    },
+    {
+      "model": "梯度提升HGB-Poisson",
+      "origin_date": "2026-12-01",
+      "n": 7200,
+      "MAE": 23.9895,
+      "RMSE": 44.1552,
+      "WAPE": 0.429,
+      "Bias": -0.8732,
+      "BiasPct": -0.0156
+    },
+    {
+      "model": "移动平均MA28",
+      "origin_date": "2026-12-01",
+      "n": 7200,
+      "MAE": 26.62,
+      "RMSE": 48.3501,
+      "WAPE": 0.4761,
+      "Bias": 1.7064,
+      "BiasPct": 0.0305
+    },
+    {
+      "model": "指数平滑SES",
+      "origin_date": "2026-12-01",
+      "n": 7200,
+      "MAE": 26.6613,
+      "RMSE": 47.9134,
+      "WAPE": 0.4768,
+      "Bias": 0.9996,
+      "BiasPct": 0.0179
+    },
+    {
+      "model": "季节朴素",
+      "origin_date": "2026-12-01",
+      "n": 7200,
+      "MAE": 34.2167,
+      "RMSE": 63.2779,
+      "WAPE": 0.6119,
+      "Bias": 1.0056,
+      "BiasPct": 0.018
+    }
+  ],
+  "selection_interval": {
+    "split": "selection",
+    "origin_dates": [
+      "2025-12-31",
+      "2026-03-31",
+      "2026-06-29",
+      "2026-09-27"
+    ],
+    "nominal_coverage": 0.8,
+    "conformal_alpha": 0.2,
+    "n": 28800,
+    "coverage_raw": 0.7567708333333333,
+    "width_raw": 68.45399459439636,
+    "n_calibrated": 21600,
+    "coverage_calibrated": 0.7977314814814814,
+    "width_calibrated": 68.9904736293833,
+    "n_calibration_by_origin": {
+      "2025-12-31": 0,
+      "2026-03-31": 7200,
+      "2026-06-29": 14400,
+      "2026-09-27": 21600
+    }
+  },
+  "test_interval": {
+    "split": "test",
+    "origin_dates": [
+      "2026-12-01"
+    ],
+    "nominal_coverage": 0.8,
+    "conformal_alpha": 0.2,
+    "n": 7200,
+    "coverage_raw": 0.7597222222222222,
+    "width_raw": 71.7959910459845,
+    "n_calibrated": 7200,
+    "coverage_calibrated": 0.8170833333333334,
+    "width_calibrated": 72.62768635773634,
+    "n_calibration_by_origin": {
+      "2026-12-01": 28800
+    },
+    "origin_date": "2026-12-01",
+    "n_calibration": 28800
+  },
   "loss_comparison": [
     {
       "variant": "poisson",
       "model": "梯度提升HGB-Poisson",
-      "MAE": 23.4176,
-      "RMSE": 44.1501,
-      "WAPE": 0.439,
-      "Bias": -0.3134,
-      "BiasPct": -0.0058,
-      "selection_score": 0.4448,
-      "n_origins": 5,
+      "MAE": 23.1893,
+      "RMSE": 43.9683,
+      "WAPE": 0.44,
+      "Bias": -0.5233,
+      "BiasPct": -0.0098,
+      "selection_score": 0.4498,
+      "n_origins": 4,
       "selected": true
     },
     {
       "variant": "ensemble",
       "model": "梯度提升HGB",
-      "MAE": 22.9969,
-      "RMSE": 44.5614,
-      "WAPE": 0.431,
-      "Bias": -3.6806,
-      "BiasPct": -0.069,
-      "selection_score": 0.5,
-      "n_origins": 5,
+      "MAE": 22.837,
+      "RMSE": 44.4026,
+      "WAPE": 0.4332,
+      "Bias": -3.3448,
+      "BiasPct": -0.0635,
+      "selection_score": 0.4966,
+      "n_origins": 4,
       "selected": false
     }
   ],
-  "interval_coverage_raw": 0.7551,
-  "interval_coverage_calibrated": 0.8025,
+  "interval_coverage_raw": 0.7568,
+  "interval_coverage_calibrated": 0.7977,
   "backtest": [
     {
       "scenario": "基准",
       "strategy": "固定21天",
       "fill_rate": 0.9489,
+      "fill_rate_a": 0.9424,
+      "fill_rate_value": 0.9601,
       "stockout_series_days": 886.05,
       "avg_inventory": 2837230.0998,
       "turnover_days": 15.742,
@@ -108,29 +282,35 @@
     {
       "scenario": "基准",
       "strategy": "历史均值+优化策略",
-      "fill_rate": 0.9412,
-      "stockout_series_days": 1130.05,
-      "avg_inventory": 2528157.4068,
-      "turnover_days": 14.079,
-      "obsolete_share": 0.1257,
-      "lost_sales": 99219.41,
-      "orders": 2878.35
+      "fill_rate": 0.941,
+      "fill_rate_a": 0.9442,
+      "fill_rate_value": 0.9564,
+      "stockout_series_days": 1134.2,
+      "avg_inventory": 2527495.571,
+      "turnover_days": 14.0768,
+      "obsolete_share": 0.1258,
+      "lost_sales": 99463.005,
+      "orders": 2878.45
     },
     {
       "scenario": "基准",
       "strategy": "HGB滚动预测+优化策略",
       "fill_rate": 0.9412,
-      "stockout_series_days": 973.65,
-      "avg_inventory": 2766577.7014,
-      "turnover_days": 15.3544,
-      "obsolete_share": 0.1162,
-      "lost_sales": 99160.23,
-      "orders": 2851.4
+      "fill_rate_a": 0.9439,
+      "fill_rate_value": 0.9559,
+      "stockout_series_days": 1123.35,
+      "avg_inventory": 2561707.0444,
+      "turnover_days": 14.2758,
+      "obsolete_share": 0.1243,
+      "lost_sales": 99121.92,
+      "orders": 2816.15
     },
     {
       "scenario": "需求+20%",
       "strategy": "固定21天",
       "fill_rate": 0.9295,
+      "fill_rate_a": 0.9226,
+      "fill_rate_value": 0.9445,
       "stockout_series_days": 1289.0,
       "avg_inventory": 2781704.3012,
       "turnover_days": 13.0725,
@@ -141,29 +321,35 @@
     {
       "scenario": "需求+20%",
       "strategy": "历史均值+优化策略",
-      "fill_rate": 0.917,
-      "stockout_series_days": 1653.4,
-      "avg_inventory": 2447024.8595,
-      "turnover_days": 11.59,
+      "fill_rate": 0.9169,
+      "fill_rate_a": 0.9211,
+      "fill_rate_value": 0.937,
+      "stockout_series_days": 1659.45,
+      "avg_inventory": 2446396.0195,
+      "turnover_days": 11.5885,
       "obsolete_share": 0.0959,
-      "lost_sales": 167873.675,
-      "orders": 3066.1
+      "lost_sales": 168205.67,
+      "orders": 3066.4
     },
     {
       "scenario": "需求+20%",
       "strategy": "HGB滚动预测+优化策略",
-      "fill_rate": 0.9251,
-      "stockout_series_days": 1315.9,
-      "avg_inventory": 2763437.0128,
-      "turnover_days": 12.9481,
-      "obsolete_share": 0.0856,
-      "lost_sales": 151600.655,
-      "orders": 3036.9
+      "fill_rate": 0.9241,
+      "fill_rate_a": 0.9265,
+      "fill_rate_value": 0.9413,
+      "stockout_series_days": 1524.8,
+      "avg_inventory": 2536442.1846,
+      "turnover_days": 11.9604,
+      "obsolete_share": 0.0927,
+      "lost_sales": 153477.69,
+      "orders": 3001.1
     },
     {
       "scenario": "交期延迟+50%",
       "strategy": "固定21天",
       "fill_rate": 0.8768,
+      "fill_rate_a": 0.8629,
+      "fill_rate_value": 0.9004,
       "stockout_series_days": 2357.15,
       "avg_inventory": 2402523.6068,
       "turnover_days": 14.214,
@@ -174,29 +360,35 @@
     {
       "scenario": "交期延迟+50%",
       "strategy": "历史均值+优化策略",
-      "fill_rate": 0.8983,
-      "stockout_series_days": 2034.35,
-      "avg_inventory": 2451363.9485,
-      "turnover_days": 14.1524,
-      "obsolete_share": 0.1296,
-      "lost_sales": 171461.03,
-      "orders": 2882.2
+      "fill_rate": 0.8981,
+      "fill_rate_a": 0.9025,
+      "fill_rate_value": 0.9226,
+      "stockout_series_days": 2039.55,
+      "avg_inventory": 2450564.4322,
+      "turnover_days": 14.1496,
+      "obsolete_share": 0.1297,
+      "lost_sales": 171737.63,
+      "orders": 2882.3
     },
     {
       "scenario": "交期延迟+50%",
       "strategy": "HGB滚动预测+优化策略",
-      "fill_rate": 0.9024,
-      "stockout_series_days": 1755.15,
-      "avg_inventory": 2669101.071,
-      "turnover_days": 15.2845,
-      "obsolete_share": 0.1201,
-      "lost_sales": 164493.015,
-      "orders": 2835.05
+      "fill_rate": 0.9025,
+      "fill_rate_a": 0.907,
+      "fill_rate_value": 0.924,
+      "stockout_series_days": 1985.2,
+      "avg_inventory": 2491852.4779,
+      "turnover_days": 14.3649,
+      "obsolete_share": 0.1278,
+      "lost_sales": 164382.775,
+      "orders": 2795.4
     },
     {
       "scenario": "促销surge",
       "strategy": "固定21天",
       "fill_rate": 0.9293,
+      "fill_rate_a": 0.9243,
+      "fill_rate_value": 0.9436,
       "stockout_series_days": 1207.5,
       "avg_inventory": 2835082.0528,
       "turnover_days": 15.0661,
@@ -207,24 +399,28 @@
     {
       "scenario": "促销surge",
       "strategy": "历史均值+优化策略",
-      "fill_rate": 0.9166,
-      "stockout_series_days": 1506.9,
-      "avg_inventory": 2544371.4608,
-      "turnover_days": 13.6305,
+      "fill_rate": 0.9165,
+      "fill_rate_a": 0.9217,
+      "fill_rate_value": 0.9359,
+      "stockout_series_days": 1510.75,
+      "avg_inventory": 2543665.6098,
+      "turnover_days": 13.6283,
       "obsolete_share": 0.1088,
-      "lost_sales": 149387.16,
-      "orders": 2928.55
+      "lost_sales": 149659.01,
+      "orders": 2928.65
     },
     {
       "scenario": "促销surge",
       "strategy": "HGB滚动预测+优化策略",
-      "fill_rate": 0.9178,
-      "stockout_series_days": 1321.1,
-      "avg_inventory": 2815194.3776,
-      "turnover_days": 14.9864,
-      "obsolete_share": 0.0997,
-      "lost_sales": 147236.28,
-      "orders": 2874.15
+      "fill_rate": 0.9167,
+      "fill_rate_a": 0.9226,
+      "fill_rate_value": 0.9354,
+      "stockout_series_days": 1514.15,
+      "avg_inventory": 2582600.2102,
+      "turnover_days": 13.8448,
+      "obsolete_share": 0.1073,
+      "lost_sales": 149195.55,
+      "orders": 2837.35
     }
   ],
   "quality": {
@@ -255,12 +451,12 @@
   "instruction_stats": {
     "n": 500,
     "dedup_attempts": 500,
-    "input_len_mean": 247.1,
-    "input_len_min": 235,
-    "input_len_max": 270,
-    "output_len_mean": 180.3,
-    "output_len_min": 148,
-    "output_len_max": 252,
+    "input_len_mean": 246.8,
+    "input_len_min": 237,
+    "input_len_max": 274,
+    "output_len_mean": 179.5,
+    "output_len_min": 150,
+    "output_len_max": 251,
     "scenario_counts": {
       "正常补货": 120,
       "缺货风险": 80,
@@ -290,5 +486,5 @@
     "CY": 8,
     "CZ": 2
   },
-  "runtime_sec": 1319.5
+  "runtime_sec": 885.6
 }
