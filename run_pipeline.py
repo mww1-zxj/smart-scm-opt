@@ -45,8 +45,8 @@ def save_chart(fig, name: str) -> None:
 def load_eval_attributions(limit: int = 3) -> list[dict]:
     """自动注入微调验收生成示例（finetune/eval_results.json）。
 
-    兼容旧结构（list）与新结构（{metrics, results, ...}）。旧结果标注
-    「上一轮微调（旧范式）」，GPU 重训后覆盖该文件即自动更新看板。
+    兼容旧结构（list）与新结构（{metrics, results, ...}）。按 training.paradigm
+    标注新/旧范式，覆盖该文件即自动更新看板。
     """
     path = ROOT / "finetune" / "eval_results.json"
     if not path.exists():
@@ -62,7 +62,9 @@ def load_eval_attributions(limit: int = 3) -> list[dict]:
         if not text:
             continue
         inp = str(r.get("input", ""))[:40]
-        out.append({"title": f"微调模型生成（上一轮旧范式，待重训更新）· {inp}",
+        paradigm = (data.get("training") or {}).get("paradigm", "") if isinstance(data, dict) else ""
+        label = "第二轮QLoRA新范式（引擎给数字）" if paradigm.startswith("engine_numbers") else "上一轮旧范式"
+        out.append({"title": f"微调模型生成（{label}）· {inp}",
                     "text": text})
     return out
 

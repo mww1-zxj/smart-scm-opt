@@ -119,7 +119,7 @@ flowchart LR
     D --> E
     E --> F[三策略回测+蒙特卡洛<br/>src/backtest.py]
     E --> G[归因模板+指令数据<br/>src/attribution.py]
-    G --> H[LoRA微调：旧范式已训一轮<br/>新范式数据就绪待GPU重训<br/>见 finetune/微调报告.md]
+    G --> H[QLoRA微调第二轮完成<br/>引擎给数字+LLM归因+校验拦截<br/>见 finetune/微调报告.md]
     E --> I[看板 dashboard.html / app.py]
 ```
 
@@ -133,8 +133,8 @@ python3 -m pytest tests/ -q       # 62个测试
 
 看板：直接用浏览器打开 `dashboard.html`（免安装、无外部依赖，五区：总览/预测/预警/补货/AI归因，
 筛选器可用）；或 `streamlit run app.py`（需另装 streamlit）。
-看板 AI 归因区前 3 条为上一轮（旧范式）微调的真实生成示例（已标注），其余为规则模板示例；
-新范式重训后覆盖 `finetune/eval_results.json` 即自动更新。
+看板 AI 归因区前 3 条为第二轮 QLoRA（新范式）微调的真实生成示例（已标注），其余为规则模板示例；
+覆盖 `finetune/eval_results.json` 即自动更新。
 
 > 本机环境说明：开发机未预装 LightGBM/XGBoost/scikit-learn/streamlit。预测层按方案替代为
 > sklearn `HistGradientBoostingRegressor`（同为直方图梯度提升，可平滑换回 LightGBM）；
@@ -191,17 +191,29 @@ smart-scm-opt/
 - **大模型归因**：新范式为「引擎算数字、LLM 只归因」——指令 input 直接给出引擎算好的
   SS/ROP/订至水平/建议量，output 只引用数字做归因与行动建议，生成文本经
   `src/validator.py` 规则校验（数字不一致/OOD 一律拦截回退模板）。
-  新范式 500 条指令数据已就绪（10 类情景，含 OOD 零销量 30 / 巨额库存冻结 25 /
-  临期风险 25 / 极端缺货边界 20，450/50 划分），**待 GPU 重训，尚未执行**。
-  上一轮旧范式微调为真实记录（2026-12-19，ModelScope NVIDIA A10 24G，
-  Qwen2.5-7B-Instruct LoRA r16、3 epoch、87 步：train loss 3.0356→0.1713，
-  eval_loss 0.2467→0.2059；val 验收 8/10 决策方向一致，2 条分布外输入有胡编倾向），
-  旧范式结果不代表新范式效果，详情见 `finetune/微调报告.md`，复现手册见 `gpu_runbook.md`。
+  新范式 500 条指令数据（10 类情景，含 OOD 零销量 30 / 巨额库存冻结 25 /
+  临期风险 25 / 极端缺货边界 20，450/50 划分）已完成第二轮重训
+  （2026-12-19，Google Colab 免费 T4，Qwen2.5-7B-Instruct QLoRA 4bit NF4 fp16，
+  3 epoch 共 87/87 步，final eval_loss 0.00416；训练用 sigma 口径修复前生成的
+  旧版指令数据，范式相同、引擎数字口径略异，如实注明）。
+  三组对照验收（`finetune/base_comparison.json`）：
+
+| 组别（10 val + 2 OOD + 2 边界，贪心解码） | 决策一致率 | 数字一致率 | 校验器放行率(val) | OOD拦截率 |
+|---|---|---|---|---|
+| Base 裸基座（disable_adapter） | 0.70 | 0.00 | 0.00 | 1.00 |
+| QLoRA 裸微调模型 | 1.00 | 1.00 | 0.90 | 1.00 |
+| QLoRA + Validator（拦截回退后 final_text） | 1.00 | 1.00 | 0.90* | 1.00 |
+
+*放行率 0.90 因 1 条 val 本身为 OOD 样本被规则拦截（预期行为）；14 条全集放行率 Base 0.00 / QLoRA 0.7857，拦截率 1.00 / 0.2143。裸模型指标与校验器放行率拆开汇报：微调解决数字引用一致性，校验器负责 OOD/不一致兜底拦截。
+
+  第一轮旧范式（ModelScope A10 24G，train loss 3.0356→0.1713、
+  eval_loss 0.2467→0.2059、val 8/10、OOD 胡编）保留为历史对照，
+  详情见 `finetune/微调报告.md`，复现手册见 `gpu_runbook.md`。
 
 ## 局限
 
 仿真数据与真实业务分布有差距；纯测试集只有一个原点（2026-12-01），
 测试结论的季节代表性有限，真实落地应滚动扩充测试期；
 回测未计订货/持有成本与仓容约束；未来促销计划用去年同期代理；
-新范式微调尚未重训，旧范式模型分布外输入仍会编造订货量，上线须经规则校验拦截。
+微调验收样本仅 10 val + 4 探针且为仿真分布，结论不外推；上线仍须经规则校验拦截 OOD/数字不一致。
 详见 `项目白皮书.md` 与 `docs/评审修复对照.md`。
