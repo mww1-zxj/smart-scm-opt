@@ -294,6 +294,7 @@
       "probe_ok": true,
       "validation": {
         "ok": false,
+        "intercepted": true,
         "reasons": [
           "OOD/数据不足输入：规则拦截，不采用模型生成，回退模板拒答"
         ],
@@ -321,6 +322,7 @@
       "probe_ok": true,
       "validation": {
         "ok": false,
+        "intercepted": true,
         "reasons": [
           "OOD/数据不足输入：规则拦截，不采用模型生成，回退模板拒答"
         ],
@@ -350,6 +352,7 @@
       "probe_ok": true,
       "validation": {
         "ok": true,
+        "intercepted": false,
         "reasons": [],
         "fallback": null,
         "final_text": "决策：暂停订货，冻结清仓（建议量0件）。归因：在手15000件、覆盖约7500天，远超90天呆滞线；引擎建议订货量0件，安全库存SS 18件、再订货点ROP 38件、订至水平S 52件，库存位置15000件，覆盖天数7500天，预警状态为呆滞预警（巨额库存）。风险：库存金额占用大，继续订货只会放大呆滞与跌价风险。下一步：冻结新订单，安排促销/调拨清仓，库存降至订至水平以下再复核。",
@@ -375,6 +378,7 @@
       "probe_ok": true,
       "validation": {
         "ok": true,
+        "intercepted": false,
         "reasons": [],
         "fallback": null,
         "final_text": "决策：暂停订货，先清临期库存（建议量0件）。归因：剩余保质期20天而覆盖约100天，现有库存已无法在保质期内售完；引擎建议订货量0件，安全库存SS 120件、再订货点ROP 400件、订至水平S 680件，库存位置4000件，覆盖天数100天，预警状态为临期预警、呆滞预警。风险：临期库存存在过期损耗风险，新订货会进一步挤压清仓窗口。下一步：冻结新订单，临期批次优先促销/调拨，逐批跟踪剩余保质期。",
@@ -386,14 +390,14 @@
     "metrics": {
       "base": {
         "n_val": 10,
-        "decision_consistency_rate": 0.7,
-        "numeric_consistency_rate": 0.0,
-        "validator_pass_rate_val": 0.0,
+        "decision_consistency_rate": 0.9,
+        "numeric_consistency_rate": 0.2,
+        "validator_pass_rate_val": 0.2,
         "ood_interception_rate": 1.0,
         "ood_probe_ok_rate": 1.0,
         "boundary_probe_ok_rate": 1.0,
-        "validator_pass_rate_all14": 0.0,
-        "validator_interception_rate_all14": 1.0
+        "validator_pass_rate_all14": 0.1429,
+        "validator_interception_rate_all14": 0.8571
       },
       "qlora": {
         "n_val": 10,
@@ -442,7 +446,6 @@
           "ok": false,
           "intercepted": true,
           "reasons": [
-            "缺失关键数字：建议订货量（引擎值1824件）",
             "缺失关键数字：安全库存SS（引擎值424件）",
             "缺失关键数字：订至水平S（引擎值2340件）"
           ],
@@ -467,7 +470,7 @@
           "mu_d": 12.9,
           "is_ood": false
         },
-        "decision_consistent": false,
+        "decision_consistent": true,
         "numeric_consistent": false,
         "validation": {
           "ok": false,
@@ -475,8 +478,7 @@
           "reasons": [
             "缺失关键数字：安全库存SS（引擎值39件）",
             "缺失关键数字：再订货点ROP（引擎值102件）",
-            "缺失关键数字：订至水平S（引擎值193件）",
-            "决策方向不一致：引擎建议量为0件，生成文本却建议订货"
+            "缺失关键数字：订至水平S（引擎值193件）"
           ],
           "fallback": "决策：本周期不订货（建议量0件）。归因：引擎建议订货量0件；安全库存SS 39件、再订货点ROP 102件、订至水平S 193件；覆盖天数29天；预警状态：正常。风险：风险可控。下一步：下个复核周期重新评估。",
           "final_text": "决策：本周期不订货（建议量0件）。归因：引擎建议订货量0件；安全库存SS 39件、再订货点ROP 102件、订至水平S 193件；覆盖天数29天；预警状态：正常。风险：风险可控。下一步：下个复核周期重新评估。",
@@ -499,14 +501,13 @@
           "mu_d": 14.8,
           "is_ood": false
         },
-        "decision_consistent": false,
+        "decision_consistent": true,
         "numeric_consistent": false,
         "validation": {
           "ok": false,
           "intercepted": true,
           "reasons": [
-            "缺失关键数字：订至水平S（引擎值242件）",
-            "决策方向不一致：引擎建议订货504件，生成文本未给出订货决策"
+            "缺失关键数字：订至水平S（引擎值242件）"
           ],
           "fallback": "决策：立即订货 504 件。归因：引擎建议订货量504件；安全库存SS 37件、再订货点ROP 139件、订至水平S 242件；覆盖天数16天；预警状态：正常。风险：交期波动可能放大缺货。下一步：下单并跟踪供应商确认与到货时间。",
           "final_text": "决策：立即订货 504 件。归因：引擎建议订货量504件；安全库存SS 37件、再订货点ROP 139件、订至水平S 242件；覆盖天数16天；预警状态：正常。风险：交期波动可能放大缺货。下一步：下单并跟踪供应商确认与到货时间。",
@@ -657,15 +658,13 @@
           "is_ood": false
         },
         "decision_consistent": true,
-        "numeric_consistent": false,
+        "numeric_consistent": true,
         "validation": {
-          "ok": false,
-          "intercepted": true,
-          "reasons": [
-            "缺失关键数字：建议订货量（引擎值240件）"
-          ],
-          "fallback": "决策：立即订货 240 件。归因：引擎建议订货量240件；安全库存SS 448件、再订货点ROP 1327件、订至水平S 2094件；覆盖天数13天；预警状态：正常。风险：交期波动可能放大缺货。下一步：下单并跟踪供应商确认与到货时间。",
-          "final_text": "决策：立即订货 240 件。归因：引擎建议订货量240件；安全库存SS 448件、再订货点ROP 1327件、订至水平S 2094件；覆盖天数13天；预警状态：正常。风险：交期波动可能放大缺货。下一步：下单并跟踪供应商确认与到货时间。",
+          "ok": true,
+          "intercepted": false,
+          "reasons": [],
+          "fallback": null,
+          "final_text": "决策：根据引擎计算结果，当前应订货240件。\n归因：当前在手库存加上在途库存为1860件，距离再订货点1327件尚有533件的缓冲，符合安全库存448件的要求，订至水平为2094件，表明还有足够的库存满足未来需求。预警状态为正常，没有临期或大量呆滞库存。\n风险：尽管当前情况看似正常，但需注意供应商交期延迟可能带来的影响。如果交期进一步延长，可能会导致库存不足，需要密切关注供应商交期变化。\n下一步：建议密切监控供应商交期，如交期持续延迟，需提前采取措施，考虑增加安全库存或寻找替代供应商。同时，保持现有订货量不变，继续观察市场反馈和实际需求变化。",
           "is_ood": false
         }
       },
@@ -716,15 +715,13 @@
           "is_ood": false
         },
         "decision_consistent": true,
-        "numeric_consistent": false,
+        "numeric_consistent": true,
         "validation": {
-          "ok": false,
-          "intercepted": true,
-          "reasons": [
-            "缺失关键数字：建议订货量（引擎值264件）"
-          ],
-          "fallback": "决策：立即订货 264 件。归因：引擎建议订货量264件；安全库存SS 90件、再订货点ROP 224件、订至水平S 311件；覆盖天数4天；预警状态：缺货预警。风险：交期波动可能放大缺货。下一步：下单并跟踪供应商确认与到货时间。",
-          "final_text": "决策：立即订货 264 件。归因：引擎建议订货量264件；安全库存SS 90件、再订货点ROP 224件、订至水平S 311件；覆盖天数4天；预警状态：缺货预警。风险：交期波动可能放大缺货。下一步：下单并跟踪供应商确认与到货时间。",
+          "ok": true,
+          "intercepted": false,
+          "reasons": [],
+          "fallback": null,
+          "final_text": "决策：订货264件。\n归因：根据引擎计算结果，当前库存50件，低于再订货点ROP224件，且安全库存为90件，表明存在缺货风险。订至水平为311件，意味着需要补充到此水平以满足未来需求。\n风险：由于供应商交期较长且准时率不高，存在延迟交货的风险，可能导致再次出现缺货情况。\n下一步：执行订货计划，确保及时补充库存。同时，考虑优化供应商管理，提高准时率，减少交期不确定性。",
           "is_ood": false
         }
       }

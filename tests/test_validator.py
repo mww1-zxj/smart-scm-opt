@@ -130,3 +130,25 @@ def test_fallback_and_decision_helpers():
     result = validate_generation(
         GOOD_ORDER, {"建议订货量": 300, "ss": 191, "ROP": 490, "S": 798})
     assert result["ok"] is True
+
+
+def test_extract_decision_zero_suggested_qty_not_order():
+    assert extract_decision(
+        "决策：维持当前库存水平，不进行额外订货。归因：建议订货量为0件。"
+    ) == "no_order"
+    assert extract_decision("归因：建议订货量为0件。") != "order"
+
+
+def test_bare_order_phrasing_passes_validation():
+    text = ("决策：订货264件。归因：安全库存为90件，再订货点ROP224件，"
+            "订至水平为311件。")
+    engine = {"suggested_qty": 264, "safety_stock": 90,
+              "rop": 224, "order_up_to": 311}
+    assert extract_decision(text) == "order"
+    result = validate_generation(text, engine)
+    assert result["ok"] is True
+    assert result["numeric_ok"] is True
+
+
+def test_extract_decision_perform_order():
+    assert extract_decision("决策：按照引擎计算结果进行订货。") == "order"

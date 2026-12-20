@@ -36,6 +36,7 @@ _FIELD_PATTERNS: dict[str, list[str]] = {
         r"立即订货\s*" + _NUM + r"\s*件",
         r"建议订货\s*" + _NUM + r"\s*件",
         r"订货量\s*[=为:：]?\s*" + _NUM + r"\s*件",
+        r"(?<![不无未停])(?:应|需)?订货\s*" + _NUM + r"\s*件",
     ],
     "safety_stock": [
         r"安全库存\s*(?:SS)?\s*[=为:：]?\s*" + _NUM + r"\s*件",
@@ -86,8 +87,10 @@ _ALIASES = {
 
 _OOD_MARKERS = ("数据不足", "零销量", "OOD", "分布外", "无销量", "销量为0", "销量=0")
 _PAUSE_MARKERS = ("暂停订货", "冻结新订单", "冻结订货", "停止订货", "促销清仓", "优先清仓")
-_NO_ORDER_MARKERS = ("本周期不订货", "暂不订货", "不订货", "继续观察")
-_ORDER_MARKERS = ("立即订货", "建议订货", "下单订货", "安排订货")
+_NO_ORDER_MARKERS = ("本周期不订货", "暂不订货", "不订货", "继续观察",
+                     "不进行额外订货", "无需额外订货", "不额外订货", "维持当前库存")
+_ORDER_MARKERS = ("立即订货", "建议订货", "下单订货", "安排订货",
+                  "进行订货", "应订货", "需订货")
 
 
 def _to_float(value: Any) -> Optional[float]:
@@ -182,9 +185,11 @@ def extract_decision(text: str) -> str:
             return "pause"
         if any(marker in scope for marker in _NO_ORDER_MARKERS):
             return "no_order"
-        if any(marker in scope for marker in _ORDER_MARKERS):
+        scope_clean = re.sub(
+            r"(?:引擎)?(?:建议)?订货量?\s*[=为:：]?\s*0(?:\.0+)?\s*件", "", scope)
+        if any(marker in scope_clean for marker in _ORDER_MARKERS):
             return "order"
-        if re.search(r"订货\s*[\d,]+\s*件", scope):
+        if re.search(r"(?:订货量?)\s*[=为:：]?\s*([1-9][\d,]*(?:\.\d+)?)\s*件", scope_clean):
             return "order"
     return "unknown"
 

@@ -104,6 +104,10 @@ def parse_args(argv=None):
     parser.add_argument("--attn-implementation", default="sdpa",
                         choices=["sdpa", "flash_attention_2", "eager"],
                         help="注意力实现（默认 %(default)s）")
+    parser.add_argument("--qlora", action="store_true", default=False,
+                        help="启用 4bit NF4 量化加载基座（适配 16GB T4；需另装 bitsandbytes>=0.43）")
+    parser.add_argument("--fp16", action="store_true", default=False,
+                        help="使用 fp16 而非 bf16（Turing/T4 等不支持原生 bf16 的 GPU 必选）")
     return parser.parse_args(argv)
 
 
@@ -131,14 +135,28 @@ def main(argv=None):
     # 重依赖延迟导入：--help 在无 GPU/无 torch 环境也能跑。
     import torch
     from peft import PeftModel
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+    use_fp16 = bool(args.fp16 or args.qlora)
+    compute_dtype = torch.float16 if use_fp16 else torch.bfloat16
 
     tok = AutoTokenizer.from_pretrained(args.base)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    base = AutoModelForCausalLM.from_pretrained(
-        args.base, torch_dtype=torch.bfloat16, device_map="auto",
-        attn_implementation=args.attn_implementation)
+    load_kwargs = dict(
+        device_map="auto",
+        attn_implementation=args.attn_implementation,
+    )
+    if args.qlora:
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+    else:
+        load_kwargs["torch_dtype"] = compute_dtype
+    base = AutoModelForCausalLM.from_pretrained(args.base, **load_kwargs)
     model = PeftModel.from_pretrained(base, args.adapter)
     model.eval()
 
