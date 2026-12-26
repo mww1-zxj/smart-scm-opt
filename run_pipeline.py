@@ -29,8 +29,9 @@ ROOT = Path(__file__).resolve().parent
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                     datefmt="%H:%M:%S")
 log = logging.getLogger("pipeline")
-plt.rcParams["font.family"] = ["PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC",
-                              "Noto Sans CJK JP", "DejaVu Sans"]  # 跨平台中文字体回退
+plt.rcParams["font.family"] = ["PingFang SC", "Hiragino Sans GB", "STHeiti",
+                              "Microsoft YaHei", "Noto Sans CJK SC",
+                              "Noto Sans CJK JP", "Arial Unicode MS", "DejaVu Sans"]  # 跨平台中文字体回退
 plt.rcParams["axes.unicode_minus"] = False
 
 
@@ -235,10 +236,19 @@ def main() -> None:
     # 图表
     fig, ax = plt.subplots(figsize=(8, 4.2))
     s = val["summary"]
-    ax.barh(s["model"], s["WAPE"] * 100, color=["#2563eb" if m == val["best_model"] else "#94a3b8" for m in s["model"]])
-    ax.set_xlabel("WAPE %（前4选优原点均值，越小越好）"); ax.set_title("模型对比：前4原点选优（第5原点纯测试，仿真数据）")
-    for i, v in enumerate(s["WAPE"] * 100):
-        ax.text(v + 0.3, i, f"{v:.1f}%", va="center")
+    lc = val["loss_comparison"]
+    sel_rows = lc[lc["selected"]] if "selected" in lc.columns else lc.iloc[0:0]
+    deployed_model = sel_rows.iloc[0]["model"] if len(sel_rows) else val["best_model"]
+    bar_colors = [
+        "#2563eb" if m == deployed_model else ("#38bdf8" if m == val["best_model"] else "#94a3b8")
+        for m in s["model"]
+    ]
+    ax.barh(s["model"], s["WAPE"] * 100, color=bar_colors)
+    ax.set_xlabel("WAPE %（前4选优原点均值，越小越好）"); ax.set_title("模型对比：前4原点选优（蓝=部署变体，浅蓝=最低WAPE；第5原点纯测试）")
+    for i, (m, v) in enumerate(zip(s["model"], s["WAPE"] * 100)):
+        lbl = f"{v:.1f}%（部署）" if m == deployed_model else f"{v:.1f}%"
+        ax.text(v + 0.3, i, lbl, va="center")
+    ax.set_xlim(0, max(s["WAPE"] * 100) * 1.18)
     save_chart(fig, "model_comparison.png")
 
     fig, ax = plt.subplots(figsize=(8, 4.6))

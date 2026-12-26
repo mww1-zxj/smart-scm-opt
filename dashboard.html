@@ -57,15 +57,22 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('nav button').forEach(x=>x.classList.remove('on'));b.classList.add('on');
  document.querySelectorAll('section').forEach(s=>s.classList.remove('on'));
  document.getElementById(b.dataset.t).classList.add('on');});
+const dep=(M.loss_comparison||[]).find(r=>r.selected);
+const depModel=dep?dep.model:M.best_model;
+const depWape=dep?dep.WAPE:M.best_wape;
+const depLabel=dep&&dep.model!==M.best_model
+ ?`部署变体 ${dep.model} WAPE（选优集；最低WAPE ${(M.best_wape*100).toFixed(1)}%）`
+ :`选优集最优 ${M.best_model} WAPE（前4原点）`;
 const kpis=[[M.n_sku+' SKU × '+M.n_warehouse+'仓','仿真序列 '+M.n_series+' 条 · '+M.n_days+' 天'],
- [(M.best_wape*100).toFixed(1)+'%','选优集最优 '+M.best_model+' WAPE（前4原点）'],
+ [(depWape*100).toFixed(1)+'%',depLabel],
  [(M.interval_coverage*100).toFixed(0)+'%','P10–P90 校准覆盖率（选优集）'],
  [M.high_risk_count+' 条','高缺货风险 SKU-仓库'],
  [M.obsolete_count+' 条','呆滞预警（覆盖>90天）'],
  ['¥'+Math.round(M.suggested_order_value).toLocaleString(),'本周期建议订货金额（仿真）']];
 document.getElementById('kpis').innerHTML=kpis.map(k=>`<div class="card"><div class="kpi">${esc(k[0])}</div><div class="lab">${esc(k[1])}</div></div>`).join('');
-document.getElementById('modelTable').innerHTML='<table><tr><th>模型</th><th>MAE</th><th>RMSE</th><th>WAPE</th><th>Bias</th></tr>'+
- M.model_summary.map(r=>`<tr><td>${esc(r.model)}</td><td>${r.MAE.toFixed(2)}</td><td>${r.RMSE.toFixed(2)}</td><td>${(r.WAPE*100).toFixed(1)}%</td><td>${r.Bias.toFixed(2)}</td></tr>`).join('')+'</table>';
+const hasBiasPct=M.model_summary.some(r=>r.BiasPct!=null);
+document.getElementById('modelTable').innerHTML='<table><tr><th>模型</th><th>MAE</th><th>RMSE</th><th>WAPE</th><th>Bias</th>'+(hasBiasPct?'<th>BiasPct</th>':'')+'</tr>'+
+ M.model_summary.map(r=>`<tr><td>${esc(r.model)}${r.model===depModel?' <span class="tag lo">部署</span>':''}</td><td>${r.MAE.toFixed(2)}</td><td>${r.RMSE.toFixed(2)}</td><td>${(r.WAPE*100).toFixed(1)}%</td><td>${r.Bias.toFixed(2)}</td>${hasBiasPct?`<td>${r.BiasPct!=null?(r.BiasPct*100).toFixed(2)+'%':'—'}</td>`:''}</tr>`).join('')+'</table>';
 const bt=M.backtest_base;
 document.getElementById('btNote').textContent=`仿真回测（基准情景，蒙特卡洛${M.mc_reps}次均值）：HGB策略满足率${(bt.opt_fill*100).toFixed(1)}%（A类${(bt.opt_fill_a*100).toFixed(1)}%、金额加权${(bt.opt_fill_value*100).toFixed(1)}%）、平均库存¥${Math.round(bt.opt_inv).toLocaleString()}；历史均值策略满足率${(bt.hist_fill*100).toFixed(1)}%（A类${(bt.hist_fill_a*100).toFixed(1)}%、金额加权${(bt.hist_fill_value*100).toFixed(1)}%）、平均库存¥${Math.round(bt.hist_inv).toLocaleString()}；固定策略满足率${(bt.fix_fill*100).toFixed(1)}%、平均库存¥${Math.round(bt.fix_inv).toLocaleString()}。`;
 const sel=document.getElementById('seriesSel');

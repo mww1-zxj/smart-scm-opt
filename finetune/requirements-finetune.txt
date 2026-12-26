@@ -7,3 +7,5 @@ transformers==4.57.3
 peft==0.17.1
 datasets==3.6.0
 accelerate==1.10.1
+# 可选：启用 --qlora（4bit NF4，适配 16GB T4）时需另装
+# bitsandbytes>=0.43

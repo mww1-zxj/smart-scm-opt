@@ -143,7 +143,7 @@ flowchart LR
 ```bash
 pip install -r requirements.txt   # numpy/pandas/scikit-learn/matplotlib（streamlit/pytest可选）
 python3 run_pipeline.py           # 一键全流水线（含三策略回测+公平性扫描；本机多任务并行实测约77分钟，单机空载更快）
-python3 -m pytest tests/ -q       # 68个测试
+python3 -m pytest tests/ -q       # 71个测试
 ```
 
 看板：直接用浏览器打开 `dashboard.html`（免安装、无外部依赖，五区：总览/预测/预警/补货/AI归因，
@@ -220,11 +220,11 @@ smart-scm-opt/
 
 | 组别（10 val + 2 OOD + 2 边界，贪心解码） | 决策一致率 | 数字一致率 | 校验器放行率(val) | OOD拦截（2条专项探针） |
 |---|---|---|---|---|
-| Base 裸基座（disable_adapter） | 0.70 | 0.00 | 0.00 | 2/2 |
+| Base 裸基座（disable_adapter） | 0.90 | 0.20 | 0.20 | 2/2 |
 | QLoRA 裸微调模型 | 1.00 | 1.00 | 0.90 | 2/2 |
 | QLoRA + Validator（拦截回退后 final_text） | 1.00 | 1.00 | 0.90* | 2/2 |
 
-*放行率 0.90 因 1 条 val 本身为 OOD 样本被规则拦截（预期行为）；14 条全集放行率 Base 0.00 / QLoRA 0.7857，拦截率 1.00 / 0.2143。裸模型指标与校验器放行率拆开汇报：微调解决数字引用一致性，校验器负责 OOD/不一致兜底拦截。
+*放行率 0.90 因 1 条 val 本身为 OOD 样本被规则拦截（预期行为）；14 条全集放行率 Base 0.1429 / QLoRA 0.7857，拦截率 0.8571 / 0.2143。指标按修复后的 `src/validator.py` 重评；Base 数字一致率 0.20 主因是未完整复述 4 项审计字段（漏字段而非编造数字）。裸模型指标与校验器放行率拆开汇报：微调解决结构化全字段审计合规与话术对齐（注：当前 450 条由规则引擎生成，`eval_loss=0.00416` 存在强模板拟合，真实落地应换计划员人工复盘语料），校验器负责 OOD/不一致兜底拦截。
 
   第一轮旧范式（ModelScope A10 24G，train loss 3.0356→0.1713、
   eval_loss 0.2467→0.2059、val 8/10、OOD 胡编）保留为历史对照，

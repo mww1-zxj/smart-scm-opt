@@ -1,9 +1,10 @@
 """LoRA 微调 Qwen2.5-7B-Instruct：引擎给数字，模型学归因与行动建议。
 
-默认即 24GB 显存配置：per_device_batch_size=2 × 梯度累积 8
+默认即 24GB 显存 bf16 配置：per_device_batch_size=2 × 梯度累积 8
 （等效 batch 16）+ gradient checkpointing（use_reentrant=False、
 enable_input_require_grads），bf16 加载基座，prompt 部分 labels 置 -100
-只对 output 计算损失。显存更大时用 --batch-size / --grad-accum /
+只对 output 计算损失。16GB T4 等环境可传 --qlora 启用 4bit NF4 QLoRA +
+fp16（需另装 bitsandbytes>=0.43）。显存更大时用 --batch-size / --grad-accum /
 --no-grad-checkpointing 调整。
 
 用法（见 gpu_runbook.md）：
@@ -66,6 +67,10 @@ def parse_args(argv=None):
     parser.add_argument("--attn-implementation", default="sdpa",
                         choices=["sdpa", "flash_attention_2", "eager"],
                         help="注意力实现（默认 %(default)s）")
+    parser.add_argument("--qlora", action="store_true", default=False,
+                        help="启用 4bit NF4 QLoRA（默认同时启用 fp16，适配 16GB T4；需另装 bitsandbytes>=0.43）")
+    parser.add_argument("--fp16", action="store_true", default=False,
+                        help="使用 fp16 而非 bf16（Turing/T4 等不支持原生 bf16 的 GPU 必选）")
     parser.add_argument("--save-strategy", default="epoch",
                         choices=["epoch", "steps", "no"], help="保存策略（默认 %(default)s）")
     parser.add_argument("--eval-strategy", default="epoch",
@@ -79,30 +84,52 @@ def main(argv=None) -> None:
     # 重依赖延迟导入：--help 与参数校验在无 GPU/无 torch 环境也能跑。
     import torch
     from datasets import Dataset
-    from peft import LoraConfig, get_peft_model
-    from transformers import (AutoModelForCausalLM, AutoTokenizer, Trainer,
-                              TrainingArguments)
+    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+    from transformers import (AutoModelForCausalLM, AutoTokenizer,
+                              BitsAndBytesConfig, Trainer, TrainingArguments)
+
+    use_fp16 = bool(args.fp16 or args.qlora)
+    compute_dtype = torch.float16 if use_fp16 else torch.bfloat16
 
     print("config: base={} train={} val={} output_dir={}".format(
         args.base, args.train, args.val, args.output_dir))
-    print("24G配置: batch_size={} grad_accum={} effective_batch={} "
+    print("训练配置: qlora={} dtype={} batch_size={} grad_accum={} effective_batch={} "
           "grad_checkpointing={} epochs={} lr={}".format(
+              args.qlora, "fp16" if use_fp16 else "bf16",
               args.batch_size, args.grad_accum, args.batch_size * args.grad_accum,
               args.grad_checkpointing, args.epochs, args.lr))
 
     tok = AutoTokenizer.from_pretrained(args.base)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    model = AutoModelForCausalLM.from_pretrained(
-        args.base, torch_dtype=torch.bfloat16, device_map="auto",
-        attn_implementation=args.attn_implementation)
+    load_kwargs = dict(
+        device_map="auto",
+        attn_implementation=args.attn_implementation,
+    )
+    if args.qlora:
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+    else:
+        load_kwargs["torch_dtype"] = compute_dtype
+    model = AutoModelForCausalLM.from_pretrained(args.base, **load_kwargs)
     model.config.use_cache = False
+    if args.qlora:
+        model = prepare_model_for_kbit_training(
+            model,
+            use_gradient_checkpointing=args.grad_checkpointing,
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+            if args.grad_checkpointing else None,
+        )
     model = get_peft_model(model, LoraConfig(
         r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
                         "gate_proj", "up_proj", "down_proj"],
         task_type="CAUSAL_LM"))
-    if args.grad_checkpointing:
+    if args.grad_checkpointing and not args.qlora:
         # use_reentrant=False 避免新版 torch 的 checkpoint 警告/报错；
         # enable_input_require_grads 保证冻结基座时梯度能传到 LoRA。
         model.gradient_checkpointing_enable(
@@ -160,7 +187,7 @@ def main(argv=None) -> None:
         if args.grad_checkpointing else None,
         num_train_epochs=args.epochs, learning_rate=args.lr,
         lr_scheduler_type="cosine", warmup_ratio=args.warmup_ratio,
-        bf16=True, logging_steps=args.logging_steps,
+        fp16=use_fp16, bf16=not use_fp16, logging_steps=args.logging_steps,
         eval_strategy=args.eval_strategy, save_strategy=args.save_strategy,
         report_to=[], seed=args.seed, remove_unused_columns=False)
     trainer = Trainer(model=model, args=train_args, train_dataset=train_ds,

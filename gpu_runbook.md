@@ -7,7 +7,10 @@
 
 ## 环境要求
 
-- GPU 显存 ≥24GB（bf16 加载 Qwen2.5-7B 约 15GB + LoRA 训练开销）。
+提供两档复现配置（脚本为唯一配置源）：
+
+- **24GB GPU bf16（默认，如 A10 24G）**：bf16 加载 Qwen2.5-7B 约 15GB + LoRA 训练开销。
+- **16GB GPU QLoRA 4bit fp16（如免费 T4 16G）**：传 `--qlora`（默认同时启用 fp16，适配 Turing 架构不支持原生 bf16），需额外安装 `bitsandbytes>=0.43`。
 - 持久化目录存放代码、数据与权重，关机前确认 adapter 已落盘。
 - 数据为仿真数据，微调产物仅用于本项目演示。
 
@@ -38,6 +41,17 @@
 
    显存更大时可用 `--batch-size` / `--grad-accum` / `--no-grad-checkpointing` 调整，
    以 `python finetune/train_lora.py --help` 为准。
+
+   16GB T4 等小显存环境复现第二轮 QLoRA（需先 `pip install "bitsandbytes>=0.43"`）：
+
+   ```bash
+   python finetune/train_lora.py \
+     --base /path/to/Qwen2.5-7B-Instruct \
+     --train finetune/train.jsonl --val finetune/val.jsonl \
+     --output-dir /path/to/outputs/lora-scm-v2 \
+     --qlora
+   ```
+
 5. 验收（输出决策一致率、数字一致率、OOD 拦截率，并保存 `eval_results.json`）：
 
    ```bash
@@ -46,6 +60,17 @@
      --adapter /mnt/workspace/outputs/lora-scm/final \
      --val finetune/val.jsonl \
      --output /mnt/workspace/outputs/lora-scm/eval_results.json
+   ```
+
+   16GB T4 QLoRA 验收同样追加 `--qlora`：
+
+   ```bash
+   python finetune/eval_lora.py \
+     --base /path/to/Qwen2.5-7B-Instruct \
+     --adapter /path/to/outputs/lora-scm-v2/final \
+     --val finetune/val.jsonl \
+     --output /path/to/outputs/lora-scm-v2/eval_results.json \
+     --qlora
    ```
 
 6. 将 `eval_results.json` 复制回仓库 `finetune/eval_results.json`，
