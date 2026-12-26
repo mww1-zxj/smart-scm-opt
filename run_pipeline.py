@@ -22,7 +22,7 @@ from src.backtest import iso_compare, run_backtest, run_fairness_sweep
 from src.data_gen import generate_demand
 from src.dashboard import build_dashboard
 from src.inventory import build_replenishment_plan, classify_abc_xyz
-from src.models import SeriesData, final_forecast, rolling_validation
+from src.models import SeriesData, final_forecast, rolling_validation, select_backtest_variant
 from src.quality import check_forecast, check_sales
 
 ROOT = Path(__file__).resolve().parent
@@ -131,14 +131,18 @@ def main() -> None:
 
     log.info("[6/7] 策略回测 + 蒙特卡洛多情景")
     # 回测 ABC 由 run_backtest 内部只用回测前历史重算（不传全期 abc_xyz）；
-    # HGB 变体传选优结果，保证回测与部署同损失口径（本版 Poisson）；
+    # 冻结回测变体。仅使用在回测首日之前已获得全部标签的选优窗口。
+    bt_selection = select_backtest_variant(
+        val["by_origin"], sd.dates[-cfg["inventory"]["backtest_days"]],
+        cfg["forecast"]["horizon"])
+    log.info("回测独立选模 %s", bt_selection)
     # 初始化继承回测前在手+在途快照
     backtest = run_backtest(sd, skus, suppliers, cfg, sales=sales,
-                            hgb_variant=val["selected_hgb_variant"])
+                            hgb_variant=bt_selection["variant"])
     backtest.to_csv(ROOT / "outputs" / "backtest_scenarios.csv", index=False)
     # 公平性对照：基准情景扫安全库存倍数，同满足率/同库存插值比较
     fairness = run_fairness_sweep(sd, skus, suppliers, cfg, sales=sales,
-                                  hgb_variant=val["selected_hgb_variant"])
+                                  hgb_variant=bt_selection["variant"])
     fairness.to_csv(ROOT / "outputs" / "fairness_sweep.csv", index=False)
     fairness_iso = iso_compare(fairness)
     log.info("公平性对照（同满足率库存差 %.2f%% / 同库存满足率差 %.2fpp）",
@@ -210,7 +214,8 @@ def main() -> None:
             "fix_fill_value": float(base.loc["固定21天", "fill_rate_value"]),
         },
         "selected_hgb_variant": val["selected_hgb_variant"],
-        "backtest_hgb_variant": val["selected_hgb_variant"],
+        "backtest_hgb_variant": bt_selection["variant"],
+        "backtest_selection": bt_selection,
         "promo_feature_basis": "364天前同期代理（预测时可得信息，训练/验证/未来/回测同口径）",
         "safety_stock_basis": "保护期L+R: SS=Z*sqrt((L+R)*sigma_d^2+mu_d^2*sigma_L^2)",
         "fairness_sweep": fairness.round(4).to_dict("records"),

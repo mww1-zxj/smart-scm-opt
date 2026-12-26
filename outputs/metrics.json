@@ -72,6 +72,21 @@
   },
   "selected_hgb_variant": "poisson",
   "backtest_hgb_variant": "poisson",
+  "backtest_selection": {
+    "start_date": "2026-09-03",
+    "horizon": 30,
+    "selection_origins": [
+      "2025-12-31",
+      "2026-03-31",
+      "2026-06-29"
+    ],
+    "latest_target_date": "2026-07-29",
+    "scores": {
+      "ensemble": 0.5298710001354898,
+      "poisson": 0.4711671163172725
+    },
+    "variant": "poisson"
+  },
   "promo_feature_basis": "364天前同期代理（预测时可得信息，训练/验证/未来/回测同口径）",
   "safety_stock_basis": "保护期L+R: SS=Z*sqrt((L+R)*sigma_d^2+mu_d^2*sigma_L^2)",
   "fairness_sweep": [

@@ -754,3 +754,37 @@ def final_forecast(sd: SeriesData, cfg: dict, hgb_variant: str | None = None,
     meta["forecast"] = meta["forecast"].round(2)
     return meta[["date", "sku_id", "warehouse", "horizon", "promo", "forecast",
                  "p10", "p90", "interval_calibrated"]]
+
+
+def select_backtest_variant(by_origin, start_date, horizon):
+    """Freeze the loss using only fully realized, pre-simulation folds.
+
+    Deployment uses its own later selection window. Exclude incomplete
+    horizons even if the origin itself is strictly before the first review.
+    """
+    start = pd.Timestamp(start_date).normalize()
+    horizon = int(horizon)
+    if horizon < 1:
+        raise ValueError("Expected a positive forecast horizon")
+    names = {v: k for k, v in VARIANT_MODEL_NAMES.items()}
+    dates = pd.to_datetime(by_origin["origin_date"]).dt.normalize()
+    usable = (by_origin["split"].eq("selection") & by_origin["model"].isin(names)
+              & ((dates + pd.Timedelta(days=horizon)) < start))
+    folds = by_origin.loc[usable, ["model", "WAPE", "BiasPct"]].copy()
+    folds["date"] = dates[usable]
+    if folds.empty or not np.isfinite(folds[["WAPE", "BiasPct"]]).all().all():
+        raise ValueError("No valid pre-backtest model comparison")
+    if (folds.duplicated(["date", "model"]).any()
+            or not folds.groupby("date").size().eq(len(names)).all()):
+        raise ValueError("Each pre-backtest origin needs one result per variant")
+    scores = {}
+    for name, part in folds.groupby("model"):
+        scores[names[name]] = float(part.WAPE.mean() + abs(part.BiasPct.mean()))
+    return {
+        "start_date": str(start.date()),
+        "horizon": horizon,
+        "selection_origins": sorted(set(folds.date.dt.strftime("%Y-%m-%d"))),
+        "latest_target_date": str((folds.date.max() + pd.Timedelta(days=horizon)).date()),
+        "scores": scores,
+        "variant": min(scores, key=lambda v: (scores[v], v)),
+    }

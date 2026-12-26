@@ -590,8 +590,7 @@ def run_backtest(sd: SeriesData, skus: pd.DataFrame, suppliers: pd.DataFrame,
     签名兼容两种调用：run_backtest(sd, skus, suppliers, cfg) 与旧流水线
     run_backtest(sd, skus, suppliers, abc_xyz, cfg, sales=sales)。
     reps 读 cfg["inventory"]["monte_carlo_reps"]。
-    hgb_variant：部署选优变体（流水线传入 rolling_validation 的
-    selected_hgb_variant，保证回测与部署同损失口径）；缺省读 cfg
+    hgb_variant：回测前独立选出的变体（所有目标日均早于回测首日）；缺省读 cfg
     inventory.hgb_variant，再缺省 poisson。
     sales 传入时初始化继承回测前一日的在手与在途快照。
 
@@ -613,7 +612,7 @@ def run_backtest(sd: SeriesData, skus: pd.DataFrame, suppliers: pd.DataFrame,
     setup = _backtest_setup(sd, skus, suppliers, cfg, sales,
                             hgb_variant=hgb_variant)
     meta, variant = setup["meta"], setup["variant"]
-    log.info("回测 HGB 变体 %s（与部署选优同口径）", variant)
+    log.info("回测 HGB 变体 %s（回测开始前冻结）", variant)
 
     rows = []
     for scen_name, scen in SCENARIOS.items():
