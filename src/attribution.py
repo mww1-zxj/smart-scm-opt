@@ -153,7 +153,8 @@ def _make_example(r, rng, cfg, scen=None):
             shelf_life, remaining_shelf)
 
     # —— 引擎计算（与优化层同一公式，模型不再心算）——
-    ss = safety_stock(mu, sigma, lead_mean, lead_std, float(r["service_level"]))
+    ss = safety_stock(mu, sigma, lead_mean, lead_std, float(r["service_level"]),
+                      review_days=review_days)  # 保护期 L+R，与优化层同口径
     rop = reorder_point(mu, lead_mean, ss)
     s_level = order_up_to(mu, lead_mean, review_days, ss)
 

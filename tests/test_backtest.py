@@ -10,9 +10,10 @@ import pytest
 
 from src.backtest import (METRIC_COLS, SCENARIOS, STRATEGIES, STRATEGY_FIXED,
                           STRATEGY_HGB, STRATEGY_HIST, _LeadEstimator,
-                          _build_meta, _derive_abc, _mu_from_pred, _residual_sigma,
-                          _simulate,
-                          run_backtest)
+                          _build_meta, _derive_abc, _initial_pipeline_schedule,
+                          _mu_from_pred, _residual_sigma, _resolve_variant,
+                          _simulate, iso_compare, run_backtest,
+                          run_fairness_sweep)
 from src.models import SeriesData
 
 N_DAYS, BACKTEST_DAYS = 260, 56
@@ -279,3 +280,79 @@ def test_residual_sigma_shrinkage_is_scale_relative_not_pooled_absolute():
     assert sigma[1] > 20.0, sigma
     # 同相对波动时 sigma 应近似同比例（20 倍量级 -> 约 20 倍 sigma）
     assert 8 < sigma[1] / sigma[0] < 40
+
+
+def test_backtest_hgb_variant_defaults_to_poisson_deployment():
+    """回测 HGB 与部署选优同口径：缺省 Poisson，显式参数优先，
+    旧 hgb_ensemble 开关仍可切回集成作对照。"""
+    assert _resolve_variant({"inventory": {}}) == "poisson"
+    assert _resolve_variant({"inventory": {"hgb_variant": "poisson"}}) == "poisson"
+    assert _resolve_variant({"inventory": {"hgb_ensemble": True}}) == "ensemble"
+    assert _resolve_variant({"inventory": {}}, "ensemble") == "ensemble"
+
+
+def test_initial_pipeline_inherited_and_conserved(data):
+    """初始化继承在途：总量守恒拆批次到货；首周期库存位置含在途，
+    订货量相应减少（旧版只继承在手会重复订货）。"""
+    sd, skus, suppliers, cfg = data
+    meta = _build_meta(sd, skus, suppliers,
+                       _derive_abc(sd, skus, start=0, end=START))
+    pipe_qty = np.full(len(sd.series), 700.0)
+    sched = _initial_pipeline_schedule(
+        pipe_qty, meta["lead_time_mean"].values.astype(float))
+    total = sum(q.sum() for lst in sched.values() for _, q in lst)
+    assert total == pytest.approx(pipe_qty.sum())
+    demand = np.full((len(sd.series), BACKTEST_DAYS), 15.0)
+    stock0 = np.full(len(sd.series), 100.0)
+    _, dec_no = _simulate(sd, meta, cfg, SCENARIOS["基准"], STRATEGY_HIST,
+                          np.random.default_rng(5), initial_stock=stock0,
+                          demand_override=demand, return_decisions=True)
+    _, dec_pipe = _simulate(sd, meta, cfg, SCENARIOS["基准"], STRATEGY_HIST,
+                            np.random.default_rng(5), initial_stock=stock0,
+                            demand_override=demand, return_decisions=True,
+                            initial_pipeline=pipe_qty)
+    # 首决策库存位置 = 在手（含首批到货）+ 剩余在途 = 100+700
+    np.testing.assert_allclose(dec_pipe[0]["position"], 800.0)
+    assert (dec_pipe[0]["qty"] <= dec_no[0]["qty"]).all()
+    assert dec_pipe[0]["qty"].sum() < dec_no[0]["qty"].sum()
+
+
+def test_backtest_ss_uses_protection_period(data):
+    """回测 SS 保护期 L+R：与公式逐值核对，且大于旧仅 L 口径。"""
+    from src.inventory import z_value
+    sd, skus, suppliers, cfg = data
+    meta = _build_meta(sd, skus, suppliers,
+                       _derive_abc(sd, skus, start=0, end=START))
+    demand = np.full((len(sd.series), BACKTEST_DAYS), 15.0)
+    _, dec = _simulate(sd, meta, cfg, SCENARIOS["基准"], STRATEGY_HIST,
+                       np.random.default_rng(5), demand_override=demand,
+                       return_decisions=True)
+    d0 = dec[0]
+    z = np.array([z_value(cfg["inventory"]["service_level"][a])
+                  for a in meta["abc"]])
+    expect = z * np.sqrt((d0["lead_est_mean"] + 7) * d0["sigma"] ** 2
+                         + d0["mu"] ** 2 * d0["lead_est_std"] ** 2)
+    np.testing.assert_allclose(d0["safety_stock"], expect, rtol=1e-9)
+    old = z * np.sqrt(d0["lead_est_mean"] * d0["sigma"] ** 2
+                      + d0["mu"] ** 2 * d0["lead_est_std"] ** 2)
+    assert (d0["safety_stock"] > old).all()
+
+
+def test_fairness_sweep_and_iso_compare(data):
+    """公平性扫描：两策略同倍数网格；iso 插值同满足率/同库存可算，
+    倍数 1.0 锚点与单点差一致。"""
+    sd, skus, suppliers, cfg = data
+    cfg1 = copy.deepcopy(cfg)
+    cfg1["inventory"]["monte_carlo_reps"] = 1
+    sweep = run_fairness_sweep(sd, skus, suppliers, cfg1,
+                               multipliers=(0.0, 1.0, 2.0))
+    assert set(sweep["strategy"]) == {STRATEGY_HIST, STRATEGY_HGB}
+    assert set(sweep["ss_multiplier"]) == {0.0, 1.0, 2.0}
+    assert len(sweep) == 6
+    iso = iso_compare(sweep)
+    assert iso["anchor_ss_multiplier"] == 1.0
+    assert iso["point_fill_diff_pp"] == pytest.approx(
+        (iso["hgb_fill_rate"] - iso["hist_fill_rate"]) * 100)
+    # 插值结果要么在对方曲线范围内给出，要么明确 None（不外推）
+    for key in ("iso_fill_inventory_diff_pct", "iso_inventory_fill_diff_pp"):
+        assert iso[key] is None or np.isfinite(iso[key])

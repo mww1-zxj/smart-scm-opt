@@ -1,11 +1,11 @@
 {
   "n": 500,
   "dedup_attempts": 500,
-  "input_len_mean": 246.8,
-  "input_len_min": 237,
-  "input_len_max": 274,
+  "input_len_mean": 247.0,
+  "input_len_min": 236,
+  "input_len_max": 275,
   "output_len_mean": 179.5,
-  "output_len_min": 150,
+  "output_len_min": 148,
   "output_len_max": 251,
   "scenario_counts": {
     "正常补货": 120,

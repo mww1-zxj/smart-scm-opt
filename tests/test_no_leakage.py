@@ -133,3 +133,27 @@ def test_tampering_test_origin_does_not_change_selection_or_calibration():
     assert val2["test_interval"]["coverage_calibrated"] < val["test_interval"]["coverage_calibrated"]
     assert val2["test_interval"]["n_calibration"] == 720
     assert val2["test_interval"]["width_calibrated"] == val["test_interval"]["width_calibrated"]
+
+
+def test_promo_feature_is_364d_proxy_not_actual_future_promo():
+    """促销口径统一：特征 promo/discount 用目标日 364 天前同期代理，
+    篡改目标日实际促销不改变 X；代理值本身可核对。"""
+    from src.models import FEATURE_NAMES, PROMO_PROXY_LAG
+    sd = _sd(n_days=500)
+    rng = np.random.default_rng(9)
+    sd.promo = (rng.random(sd.promo.shape) < 0.2).astype(float)
+    sd.discount = sd.promo * 0.25
+    origin = 460
+    X1, _, meta = build_samples(sd, [origin], 30)
+    sd2 = copy.deepcopy(sd)
+    sd2.promo[:, origin + 1:] = 1.0 - sd2.promo[:, origin + 1:]
+    sd2.discount[:, origin + 1:] = 0.99
+    X2, _, _ = build_samples(sd2, [origin], 30)
+    assert np.array_equal(X1, X2)  # 实际未来促销不进特征
+    pi = FEATURE_NAMES.index("promo")
+    # 第 1 步目标日 origin+1，代理为 origin+1-364 日实际促销
+    n_series = len(sd.series)
+    np.testing.assert_allclose(X1[:n_series, pi],
+                               sd.promo[:, origin + 1 - PROMO_PROXY_LAG])
+    np.testing.assert_allclose(meta["promo"].values[:n_series],
+                               sd.promo[:, origin + 1 - PROMO_PROXY_LAG])

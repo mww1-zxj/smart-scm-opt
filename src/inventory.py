@@ -1,9 +1,14 @@
 """库存优化：ABC/XYZ 分类、安全库存、再订货点、补货建议与双向预警。
 
-公式（需求与交期双波动）：
-  安全库存 SS = Z x sqrt(L x sigma_d^2 + mu_d^2 x sigma_L^2)
-  再订货点 ROP = mu_d x L + SS
+公式（需求与交期双波动，周期复核保护期口径）：
+  安全库存 SS = Z x sqrt((L+R) x sigma_d^2 + mu_d^2 x sigma_L^2)
+  再订货点 ROP = mu_d x L + SS（预警线，非周期复核的订货触发点）
   订至水平 S = mu_d x (L + R) + SS        （R 为复核周期，天）
+  假设：周期复核下一次订货须覆盖到下个复核点下单到货为止，保护期
+  为 L+R 而非仅交期 L，故需求波动项按 (L+R) 天累计（日需求近似
+  独立同分布、sigma_d 为日预测残差标准差）；交期波动项仍为
+  mu_d^2 x sigma_L^2（交期随机性只作用于在途订单本身）。
+  旧版只按 L 天算需求波动，系统性低估 SS（评审 P2 已修正）。
   建议订货量 = max(0, S - 在手 - 在途)，向上取整到包装规格并满足 MOQ，
                且不超过保质期内可售量（mu_d x shelf_life - 库存位置）
 其中 mu_d 为未来预测日均需求；sigma_d 优先用样本外预测残差标准差
@@ -43,8 +48,13 @@ def z_value(service_level: float) -> float:
 
 
 def safety_stock(mu_d: float, sigma_d: float, lead_mean: float, lead_std: float,
-                 service_level: float) -> float:
-    var = lead_mean * sigma_d ** 2 + mu_d ** 2 * lead_std ** 2
+                 service_level: float, review_days: float = 0.0) -> float:
+    """保护期 (L+R) 安全库存：SS = Z*sqrt((L+R)*sigma_d^2 + mu_d^2*sigma_L^2)。
+
+    review_days 为复核周期 R（周期复核必填，如 7）；缺省 0 退化为
+    连续复核口径（仅交期 L），仅供对照/兼容，生产调用须传 R。
+    """
+    var = (lead_mean + review_days) * sigma_d ** 2 + mu_d ** 2 * lead_std ** 2
     return z_value(service_level) * float(np.sqrt(max(var, 0.0)))
 
 
@@ -175,7 +185,8 @@ def build_replenishment_plan(sales: pd.DataFrame, skus: pd.DataFrame, suppliers:
     df["sigma_source"] = np.where(use_residual, SIGMA_SOURCE_RESIDUAL, SIGMA_SOURCE_HISTORY)
 
     df["service_level"] = df["abc"].map(service)
-    df["safety_stock"] = [safety_stock(r.mu_d, r.sigma_d, r.lead_time_mean, r.lead_time_std, r.service_level)
+    df["safety_stock"] = [safety_stock(r.mu_d, r.sigma_d, r.lead_time_mean, r.lead_time_std,
+                                       r.service_level, review_days=review)
                           for r in df.itertuples()]
     df["rop"] = reorder_point(df["mu_d"], df["lead_time_mean"], df["safety_stock"])
     df["order_up_to"] = order_up_to(df["mu_d"], df["lead_time_mean"], review, df["safety_stock"])
@@ -222,7 +233,8 @@ def build_replenishment_plan(sales: pd.DataFrame, skus: pd.DataFrame, suppliers:
         if np.isfinite(r.cover_days) and r.cover_days > r.shelf_life_days:
             parts.append(f"覆盖天数超过保质期{r.shelf_life_days}天，临期风险")
         if r.promo_days_30d > 0:
-            parts.append(f"未来30天有{int(r.promo_days_30d)}天促销，预测已含促销提升")
+            parts.append(f"未来30天按去年同期代理预计{int(r.promo_days_30d)}天促销"
+                         "（代理口径，非已知促销计划）")
         if r.suggested_qty > 0:
             parts.append(f"库存位置低于订至水平，建议订{r.suggested_qty}件")
             if r.capped_by_shelf_life:

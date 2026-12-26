@@ -15,7 +15,9 @@
 用于选优（Poisson vs ensemble、best_model）/conformal 校准/
 residual_sigma/特征重要性，最后 1 个原点为 test，只报告测试指标、
 不参与任何选优与校准。训练样本的预测目标日严格不晚于原点，特征只用
-原点及以前的需求（促销/折扣为事先已知的计划协变量）；ABC 分层可按
+原点及以前的需求（目标日促销/折扣未知，用 364 天前同期值代理，
+与 final_forecast / 回测预测同一口径，均为预测时点可得信息；
+旧版验证用目标日实际促销，属已知未来促销假设，指标偏乐观，已统一）；ABC 分层可按
 原点传参（callable 或 {原点日期: {sku: abc}}），避免全期分层泄漏，
 杜绝时间泄漏，见 tests/test_no_leakage.py。
 预测区间：P10/P90 分位数模型 + Split Conformal（CQR）校准——按
@@ -46,6 +48,10 @@ CATEGORICAL_FEATURES = [FEATURE_NAMES.index("category_code"),
                         FEATURE_NAMES.index("warehouse_code")]
 
 HGB_VARIANTS = ("ensemble", "poisson")
+# 促销代理滞后天数：目标日促销在预测时点未知，统一用 364 天前
+# （52 周整、同星期）同期促销/折扣代理。训练样本、滚动验证、
+# final_forecast、回测预测四处共用此口径（预测时点可得信息）。
+PROMO_PROXY_LAG = 364
 VARIANT_MODEL_NAMES = {"ensemble": "梯度提升HGB", "poisson": "梯度提升HGB-Poisson"}
 
 
@@ -99,9 +105,13 @@ def build_samples(sd: SeriesData, origins: list[int], horizon: int,
                   future_dates: pd.DatetimeIndex | None = None) -> tuple[np.ndarray, np.ndarray | None, pd.DataFrame]:
     """构造 (原点, 步长) 样本。future_* 仅最终预测时传入（未来促销计划）。
 
-    防泄漏约定：任一样本的特征只依赖原点当日及以前的需求历史，以及目标日
-    的日历与促销计划（promo/discount 视为事先已知的计划协变量）；目标日
-    需求只进 y，不进 X。篡改原点之后的需求，X 不变（tests/test_no_leakage.py）。
+    防泄漏约定：任一样本的特征只依赖原点当日及以前的需求历史与目标日
+    日历；目标日实际促销/折扣在预测时点未知，特征中的 promo/discount
+    一律用 PROMO_PROXY_LAG（364）天前同期值代理（ti-364 <= origin，
+    预测时可得；历史不足 364 天时置 0），meta 的 promo 列亦为代理值。
+    目标日需求只进 y，不进 X。篡改原点之后的需求或实际促销，X 不变
+    （tests/test_no_leakage.py）。future_* 分支同理：调用方传入的须是
+    代理促销（final_forecast / 回测均按 364 天前同期构造）。
     """
     xs, ys, meta = [], [], []
     for origin in origins:
@@ -111,7 +121,13 @@ def build_samples(sd: SeriesData, origins: list[int], horizon: int,
         for h in range(1, horizon + 1):
             ti = origin + h
             if ti < sd.n_days:
-                date = sd.dates[ti]; promo = sd.promo[:, ti]; disc = sd.discount[:, ti]
+                date = sd.dates[ti]
+                # 目标日实际促销预测时未知：用 364 天前同期代理（可得信息）
+                lag = ti - PROMO_PROXY_LAG
+                if lag >= 0:
+                    promo = sd.promo[:, lag]; disc = sd.discount[:, lag]
+                else:
+                    promo = np.zeros(len(sd.series)); disc = np.zeros(len(sd.series))
                 y = sd.demand[:, ti]
             else:
                 fi = ti - sd.n_days
@@ -691,8 +707,8 @@ def final_forecast(sd: SeriesData, cfg: dict, hgb_variant: str | None = None,
     """全量训练 HGB 点预测 + P10/P90，预测未来 horizon 天。
 
     训练原点与未来促销代理均按可用历史自适应，不假设 n_days 下限：
-    历史 >= 365+horizon 天时促销计划用去年同期代理；更短时用最近 horizon
-    天的促销形态代理；历史不足 horizon 天时促销置 0。
+    未来促销用 PROMO_PROXY_LAG（364）天前同期代理（与训练/验证样本
+    特征同一口径）；历史不足 364 天时促销置 0。
     hgb_variant：rolling_validation 在 selection 原点选出的变体（None 时
     读 cfg forecast.hgb_variant，再缺省 ensemble，保持旧调用兼容）。
     conformal_corrections：rolling_validation 返回的校正表（只由 selection
@@ -711,12 +727,12 @@ def final_forecast(sd: SeriesData, cfg: dict, hgb_variant: str | None = None,
     train_origins = _train_origins(origin, horizon, fc["min_history"], fc["train_origin_step"])
     Xtr, ytr, _ = build_samples(sd, train_origins, horizon)
     future_dates = pd.date_range(sd.dates[-1] + pd.Timedelta(days=1), periods=horizon, freq="D")
-    if sd.n_days >= 365 + horizon:
-        future_promo = sd.promo[:, sd.n_days - 365:sd.n_days - 365 + horizon]
-        future_disc = sd.discount[:, sd.n_days - 365:sd.n_days - 365 + horizon]
-    elif sd.n_days > horizon:
-        future_promo = sd.promo[:, -horizon:]
-        future_disc = sd.discount[:, -horizon:]
+    if sd.n_days >= PROMO_PROXY_LAG:
+        # 目标日 n_days+h-1 的代理为其 364 天前，即下标 n_days-364+h-1
+        future_promo = sd.promo[:, sd.n_days - PROMO_PROXY_LAG:
+                                sd.n_days - PROMO_PROXY_LAG + horizon]
+        future_disc = sd.discount[:, sd.n_days - PROMO_PROXY_LAG:
+                                  sd.n_days - PROMO_PROXY_LAG + horizon]
     else:
         future_promo = np.zeros((len(sd.series), horizon))
         future_disc = np.zeros((len(sd.series), horizon))

@@ -44,7 +44,8 @@
       "B": 0.9,
       "C": 0.85
     },
-    "shelf_life_warn_ratio": 0.8
+    "shelf_life_warn_ratio": 0.8,
+    "hgb_variant": "poisson"
   },
   "seed": 20261219
 }

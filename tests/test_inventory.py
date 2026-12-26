@@ -148,3 +148,11 @@ def test_shelf_life_warning_and_order_cap_in_plan():
     assert "保质期" in slow["reason"]
     # 所有建议量都不超过保质期可售上限
     assert (plan["suggested_qty"] <= plan["shelf_cap_qty"] + 1e-9).all()
+
+
+def test_safety_stock_protection_period_L_plus_R():
+    # 周期复核保护期：SS = Z*sqrt((L+R)*sigma_d^2 + mu^2*sigma_L^2)
+    expected = z_value(0.95) * math.sqrt((7 + 7) * 10 ** 2 + 50 ** 2 * 2 ** 2)
+    assert safety_stock(50, 10, 7, 2, 0.95, review_days=7) == pytest.approx(expected)
+    # 保护期 SS 严格大于旧版仅交期口径（review_days=0 退化为旧公式）
+    assert safety_stock(50, 10, 7, 2, 0.95, review_days=7) > safety_stock(50, 10, 7, 2, 0.95)

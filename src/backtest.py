@@ -3,7 +3,8 @@
 三组对照（同一情景、同一 rep 用同种子配对，需求与交期随机流一致）：
   1. ``固定21天``：周复核、订至 21 天历史均量，不分 ABC、无安全库存。
   2. ``历史均值+优化策略``：周复核、订至 S = mu*(L_est+R)+SS，
-     SS = Z*sqrt(L_est*sigma^2 + mu^2*sigma_L_est^2)，Z 按 ABC 服务水平分档；
+     SS = Z*sqrt((L_est+R)*sigma^2 + mu^2*sigma_L_est^2)（周期复核
+     保护期 L+R 口径，与 inventory.safety_stock 同公式），Z 按 ABC 分档；
      mu/sigma 用复核时点之前 90 天已实现需求估计。
   3. ``HGB滚动预测+优化策略``：同上订至水平公式，但 mu 换成 HGB 对未来
      (L_est+R) 期累计需求的精确分数天口径（逐日预测求和 + 分数天插值，
@@ -36,11 +37,15 @@
     inventory.hgb_train_origin_step 可调）、训练步长上限
     H = ceil(最大基准交期)+复核周期；t=0 的模型只用回测前历史，
     各情景/rep 完全相同，run_backtest 只训一次并共享（不跨路径泄漏：
-    该模型不含任何情景已实现数据）。回测内默认单平方损失 HGB
-    （max_iter=250，cfg inventory.hgb_max_iter；补货 mu 本就是均值口径），
-    而非 models 的平方+绝对集成——全量 240 序列实测集成约 17s/次、
-    单模型约 4s/次，reps=20 时需重训 241 次，集成约 70 分钟不可接受；
-    cfg inventory.hgb_ensemble=true 可切回集成。训练/预测以
+    该模型不含任何情景已实现数据）。回测内 HGB 损失变体与部署选优
+    同口径：run_backtest(hgb_variant=...) 由流水线传入
+    rolling_validation 选出的变体（本版为 Poisson），缺省读 cfg
+    inventory.hgb_variant、再缺省 poisson；旧版回测用单平方损失、
+    与部署 Poisson 口径不一致（评审 P2 已修正）。max_iter=250
+    （cfg inventory.hgb_max_iter，部署点预测为 400，迭代数差异为
+    耗时约束、已标注；损失函数口径一致）。cfg
+    inventory.hgb_ensemble=true 仍可切回平方+绝对集成作对照。
+    训练/预测以
     threadpool_limits(1) 包裹：本机 1.5 CPU 配额下 OpenMP 多线程
     争抢实测慢一个数量级（>110s vs 8s），cfg inventory.hgb_threads 可调。
 
@@ -50,6 +55,15 @@
 ABC 分档仅用回测开始前历史（demand[:, :start] x unit_cost 年化累计
 70%/90%）：run_backtest 无论传入什么 abc_xyz 都内部重算，传入值被忽略，
 杜绝服务水平分档用到回测期信息。
+初始化继承回测开始前一日的在手库存与在途订单（sales 的 on_hand /
+pipeline 快照；旧版只继承在手、丢弃在途，评审 P2 已修正）。在途
+只有总量、无逐单到货日，按「剩余交期在 [0, L) 内均匀」假设拆成
+逐日等额批次到货（L 为基准交期均值），到货时按名义交期更新交期
+估计，不引入额外信息。
+公平性对照：run_fairness_sweep 在基准情景扫描安全库存倍数
+（历史/HGB 两策略同倍数网格、同种子配对），iso_compare 在扫描曲线
+上插值给出同满足率下库存差与同库存下满足率差，避免只报单点
+tradeoff 就下优劣结论。
 指标：fill_rate 满足率、fill_rate_a A 类需求满足率、
 fill_rate_value 金额加权满足率（sold 金额/需求金额）、
 stockout_series_days 缺货序列天数、
@@ -65,12 +79,11 @@ import math
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingRegressor
 from threadpoolctl import threadpool_limits
 
 from .inventory import z_value
-from .models import (FEATURE_NAMES, SeriesData, build_samples,
-                     fit_hgb_ensemble, predict_ensemble)
+from .models import (PROMO_PROXY_LAG, SeriesData, build_samples,
+                     fit_hgb_variant, predict_variant)
 
 log = logging.getLogger(__name__)
 
@@ -135,10 +148,18 @@ def _observed_sd(sd: SeriesData, observed: np.ndarray, origin: int) -> SeriesDat
     return view
 
 
-def _predict_hgb(models, X: np.ndarray) -> np.ndarray:
-    if isinstance(models, tuple):  # fit_hgb_ensemble 返回二元组
-        return predict_ensemble(models, X)
-    return np.clip(models.predict(X), 0, None)
+def _resolve_variant(cfg: dict, hgb_variant: str | None = None) -> str:
+    """回测 HGB 变体：显式参数 > cfg inventory.hgb_variant >
+    cfg inventory.hgb_ensemble=true（旧对照开关）> poisson（部署口径）。"""
+    inv = cfg.get("inventory", {})
+    variant = hgb_variant or inv.get("hgb_variant")
+    if variant is None and inv.get("hgb_ensemble"):
+        variant = "ensemble"
+    return variant or "poisson"
+
+
+def _predict_hgb(models, X: np.ndarray, variant: str = "poisson") -> np.ndarray:
+    return predict_variant(models, X, variant)
 
 
 def _residual_sigma(resid: np.ndarray, actual: np.ndarray) -> np.ndarray:
@@ -162,7 +183,7 @@ def _residual_sigma(resid: np.ndarray, actual: np.ndarray) -> np.ndarray:
 
 
 def _train_hgb(sd: SeriesData, observed: np.ndarray, origin: int,
-               horizon: int, cfg: dict) -> dict | None:
+               horizon: int, cfg: dict, variant: str = "poisson") -> dict | None:
     """在 origin（复核日前一天）时点训练 HGB；数据不足返回 None 走均值兜底。
 
     训练样本目标日 <= origin < 复核日（C1/C4）。最后一个训练原点留作
@@ -182,20 +203,13 @@ def _train_hgb(sd: SeriesData, observed: np.ndarray, origin: int,
     Xtr, ytr, _ = build_samples(view, train_origins, horizon)
     Xva, yva, _ = build_samples(view, [val_origin], horizon)
     with threadpool_limits(limits=int(inv.get("hgb_threads", 1))):
-        if inv.get("hgb_ensemble"):
-            models = fit_hgb_ensemble(Xtr, ytr)
-        else:
-            cat_idx = [FEATURE_NAMES.index(c)
-                       for c in ("category_code", "warehouse_code")]
-            models = HistGradientBoostingRegressor(
-                max_iter=int(inv.get("hgb_max_iter", 250)), learning_rate=0.06,
-                max_leaf_nodes=31, min_samples_leaf=40, l2_regularization=0.1,
-                early_stopping=False, categorical_features=cat_idx,
-                random_state=20261219).fit(Xtr, ytr)
+        # 损失变体与部署选优同口径（默认 Poisson），max_iter 250 为耗时约束
+        models = fit_hgb_variant(Xtr, ytr, variant,
+                                 max_iter=int(inv.get("hgb_max_iter", 250)))
         # 残差 sigma：验证原点 H 步预测残差，逐序列 + 向相对量级先验收缩
-        resid = (_predict_hgb(models, Xva) - yva).reshape(horizon, -1)
+        resid = (_predict_hgb(models, Xva, variant) - yva).reshape(horizon, -1)
     sigma = _residual_sigma(resid, yva.reshape(horizon, -1))
-    return {"models": models, "sigma_resid": sigma, "horizon": horizon,
+    return {"models": models, "variant": variant, "sigma_resid": sigma, "horizon": horizon,
             "threads": int(inv.get("hgb_threads", 1)),
             "train_origin": origin,
             "max_train_target": int(max(train_origins) + horizon),
@@ -207,8 +221,9 @@ def _hgb_forecast_mu(sd: SeriesData, observed: np.ndarray, origin: int,
     """用已训模型在 origin 时点预测，返回逐序列未来 (L_est+R) 期日均需求。"""
     horizon = trained["horizon"]
     view = _observed_sd(sd, observed, origin)
-    # 未来促销/折扣代理：364 天前同期（计划口径），不足则 0；不读真实未来
-    lag = origin + 1 - 364
+    # 未来促销/折扣代理：364 天前同期（与 models 训练/验证同口径），
+    # 不足则 0；不读真实未来促销
+    lag = origin + 1 - PROMO_PROXY_LAG
     if lag >= 0:
         future_promo = sd.promo[:, lag:lag + horizon]
         future_disc = sd.discount[:, lag:lag + horizon]
@@ -224,7 +239,8 @@ def _hgb_forecast_mu(sd: SeriesData, observed: np.ndarray, origin: int,
     Xf, _, _ = build_samples(view, [origin], horizon,
                              future_promo, future_disc, future_dates)
     with threadpool_limits(limits=trained.get("threads", 1)):
-        pred = _predict_hgb(trained["models"], Xf).reshape(horizon, -1).T  # [序列, 步]
+        pred = _predict_hgb(trained["models"], Xf,
+                            trained.get("variant", "poisson")).reshape(horizon, -1).T  # [序列, 步]
     return _mu_from_pred(pred, lead_est, review)
 
 
@@ -251,16 +267,58 @@ def _mu_from_pred(pred: np.ndarray, lead_est: np.ndarray, review: int) -> np.nda
     return np.maximum(demand_lr / np.maximum(total, 1e-9), 0.0)
 
 
+def _initial_pipeline_schedule(initial_pipeline: np.ndarray,
+                               lead_mean: np.ndarray) -> dict[int, list[tuple[int, np.ndarray]]]:
+    """把回测开始前在途总量拆成逐日到货批次。
+
+    快照只有在途总量、无逐单到货日。假设在途订单的剩余交期在
+    [0, L) 天内均匀分布（L=基准交期均值，策略可见信息）：每条序列
+    的在途量等额拆到第 0..ceil(L)-1 天到货。order_day 记为
+    到货日 - round(L)，使到货时交期估计观测到的名义交期为 round(L)，
+    不把拆分假设伪装成交期信息。总量守恒：各批次之和 = 在途总量。
+    """
+    qty = np.asarray(initial_pipeline, dtype=float)
+    schedule: dict[int, list[tuple[int, np.ndarray]]] = {}
+    if qty is None or not np.any(qty > 0):
+        return schedule
+    span = np.maximum(np.ceil(np.asarray(lead_mean, dtype=float)).astype(int), 1)
+    for t in range(int(span.max())):
+        active = (span > t) & (qty > 0)
+        if not active.any():
+            continue
+        tranche = np.where(active, qty / np.maximum(span, 1), 0.0)
+        # 同一批次内名义交期可能不同：按 round(L) 分组登记 order_day
+        for nominal in np.unique(np.round(lead_mean[active]).astype(int)):
+            mask = active & (np.round(lead_mean).astype(int) == nominal)
+            if mask.any():
+                schedule.setdefault(t, []).append(
+                    (t - int(nominal), np.where(mask, tranche, 0.0)))
+    return schedule
+
+
 def _simulate(sd: SeriesData, meta: pd.DataFrame, cfg: dict, scenario: dict,
               policy: str, rng: np.random.Generator,
               initial_stock: np.ndarray | None = None,
               demand_override: np.ndarray | None = None,
               hgb_initial: dict | None = None,
-              return_decisions: bool = False):
+              return_decisions: bool = False,
+              initial_pipeline: np.ndarray | None = None,
+              hgb_variant: str | None = None,
+              ss_multiplier: float = 1.0,
+              fixed_days: float = 21.0,
+              hgb_model_cache: dict | None = None,
+              cache_key=None):
     """单情景单 rep 仿真。demand_override 仅供测试注入已实现需求矩阵。
 
     return_decisions=True 时额外返回逐复核日决策日志（target/qty/mu/sigma/
     估计交期/训练目标日上限），供无泄漏断言测试使用。
+    initial_pipeline：回测开始前在途总量（逐序列），按剩余交期均匀
+    假设拆批次到货（见 _initial_pipeline_schedule）。
+    ss_multiplier：安全库存倍数（公平性扫描用，1.0 为正式口径）；
+    fixed_days：固定策略订至天数（扫描对照用，正式口径 21）。
+    hgb_model_cache/cache_key：同一需求路径（同情景同 rep）下 HGB
+    训练只依赖已实现需求、与 ss_multiplier 无关，扫描时以
+    (cache_key, t) 缓存已训模型避免重复训练（不跨需求路径共享）。
     """
     inv = cfg["inventory"]
     days = int(inv["backtest_days"])
@@ -295,8 +353,12 @@ def _simulate(sd: SeriesData, meta: pd.DataFrame, cfg: dict, scenario: dict,
                               meta["lead_time_std"].values.astype(float))
     mu0 = observed[:, max(0, start - 90):start].mean(1)
     stock = initial_stock.copy() if initial_stock is not None else mu0 * 14
-    # pipeline: 到货日 -> [(下单日, qty 向量)]，到货时才更新估计交期
-    pipeline: dict[int, list[tuple[int, np.ndarray]]] = {}
+    # pipeline: 到货日 -> [(下单日, qty 向量)]，到货时才更新估计交期；
+    # 初始化继承回测前在途订单（拆批次到货，见 helper 假设说明）
+    pipeline: dict[int, list[tuple[int, np.ndarray]]] = (
+        _initial_pipeline_schedule(initial_pipeline,
+                                   meta["lead_time_mean"].values.astype(float))
+        if initial_pipeline is not None else {})
     hgb_horizon = int(math.ceil(meta["lead_time_mean"].max())) + review
     trained: dict | None = hgb_initial
     last_train_t: int | None = 0 if hgb_initial is not None else None
@@ -324,11 +386,13 @@ def _simulate(sd: SeriesData, meta: pd.DataFrame, cfg: dict, scenario: dict,
             if policy == STRATEGY_FIXED:
                 mu, sigma = mu_hist, sigma_hist
                 ss = np.zeros(len(sd.series))
-                target = mu * 21
+                target = mu * fixed_days
             elif policy == STRATEGY_HIST:
                 mu, sigma = mu_hist, sigma_hist
-                ss = z * np.sqrt(lead_est.mean * sigma ** 2
-                                 + mu ** 2 * lead_est.std ** 2)
+                # 保护期 L+R 安全库存（与 inventory.safety_stock 同公式）
+                ss = ss_multiplier * z * np.sqrt(
+                    (lead_est.mean + review) * sigma ** 2
+                    + mu ** 2 * lead_est.std ** 2)
                 target = mu * (lead_est.mean + review) + ss
             elif policy == STRATEGY_HGB:
                 origin = start + t - 1  # 严格早于复核日 start+t
@@ -336,7 +400,15 @@ def _simulate(sd: SeriesData, meta: pd.DataFrame, cfg: dict, scenario: dict,
                     last_train_t is not None and t - last_train_t >= retrain_every
                     and t + retrain_every <= days)
                 if need_retrain:
-                    new = _train_hgb(sd, observed, origin, hgb_horizon, cfg)
+                    variant = _resolve_variant(cfg, hgb_variant)
+                    cache_id = (cache_key, t) if hgb_model_cache is not None else None
+                    if cache_id is not None and cache_id in hgb_model_cache:
+                        new = hgb_model_cache[cache_id]
+                    else:
+                        new = _train_hgb(sd, observed, origin, hgb_horizon, cfg,
+                                         variant=variant)
+                        if cache_id is not None and new is not None:
+                            hgb_model_cache[cache_id] = new
                     if new is not None:
                         trained, last_train_t = new, t
                 if trained is not None:
@@ -346,8 +418,9 @@ def _simulate(sd: SeriesData, meta: pd.DataFrame, cfg: dict, scenario: dict,
                     max_train_target = trained["max_train_target"]
                 else:  # 历史太短训不出模型：退化为历史均值（日志可查）
                     mu, sigma = mu_hist, sigma_hist
-                ss = z * np.sqrt(lead_est.mean * sigma ** 2
-                                 + mu ** 2 * lead_est.std ** 2)
+                ss = ss_multiplier * z * np.sqrt(
+                    (lead_est.mean + review) * sigma ** 2
+                    + mu ** 2 * lead_est.std ** 2)
                 target = mu * (lead_est.mean + review) + ss
             else:
                 raise ValueError(f"未知策略: {policy}")
@@ -363,6 +436,8 @@ def _simulate(sd: SeriesData, meta: pd.DataFrame, cfg: dict, scenario: dict,
                     "lead_est_mean": lead_est.mean.copy(),
                     "lead_est_std": lead_est.std.copy(),
                     "max_train_target": max_train_target,
+                    "hgb_variant": (trained.get("variant")
+                                    if policy == STRATEGY_HGB and trained else None),
                     # 诊断分解：target = mu_component + safety_stock
                     # （hist/HGB 的 mu_component = mu*(L_est+R)，固定策略 = mu*21）
                     "mu_hist": mu_hist.copy(), "sigma_hist": sigma_hist.copy(),
@@ -459,15 +534,66 @@ def _build_meta(sd: SeriesData, skus: pd.DataFrame, suppliers: pd.DataFrame,
     return meta
 
 
+def _backtest_setup(sd: SeriesData, skus: pd.DataFrame, suppliers: pd.DataFrame,
+                    cfg: dict, sales: pd.DataFrame | None,
+                    hgb_variant: str | None = None) -> dict:
+    """回测共同初始化：回测前 ABC、meta、初始在手+在途快照、t=0 HGB。
+
+    初始状态取回测开始日前一日快照的 on_hand 与 pipeline 两列
+    （在途必须继承，旧版只继承在手会让首周期重复订货）。
+    sales 无 pipeline 列时在途按 0 处理（兼容旧构造数据）。
+    """
+    inv = cfg["inventory"]
+    days = int(inv["backtest_days"])
+    start = sd.n_days - days
+    if start < 1:
+        raise ValueError(f"backtest_days={days} 须小于总天数 {sd.n_days}（需留历史窗口）")
+    abc_xyz = _derive_abc(sd, skus, start=0, end=start)
+    meta = _build_meta(sd, skus, suppliers, abc_xyz)
+    initial_stock = initial_pipeline = None
+    if sales is not None:
+        start_date = sd.dates[start]
+        snap = (sales[sales["date"] < start_date].sort_values("date")
+                .groupby(["sku_id", "warehouse"]).tail(1)
+                .set_index(["sku_id", "warehouse"]))
+        initial_stock = np.array(
+            [snap.loc[(r.sku_id, r.warehouse), "on_hand"]
+             for r in sd.series.itertuples()], dtype=float)
+        if "pipeline" in snap.columns:
+            initial_pipeline = np.array(
+                [snap.loc[(r.sku_id, r.warehouse), "pipeline"]
+                 for r in sd.series.itertuples()], dtype=float)
+        else:
+            initial_pipeline = np.zeros(len(sd.series))
+    review = int(inv["review_period_days"])
+    hgb_horizon = int(math.ceil(meta["lead_time_mean"].max())) + review
+    observed0 = np.zeros((len(sd.series), sd.n_days))
+    observed0[:, :start] = sd.demand[:, :start]
+    variant = _resolve_variant(cfg, hgb_variant)
+    hgb_initial = _train_hgb(sd, observed0, start - 1, hgb_horizon, cfg,
+                             variant=variant)
+    if hgb_initial is None:
+        log.warning("历史不足以训练初始 HGB，HGB 策略将退化为历史均值直至可训")
+    return {"meta": meta, "start": start, "variant": variant,
+            "initial_stock": initial_stock,
+            "initial_pipeline": initial_pipeline,
+            "hgb_initial": hgb_initial}
+
+
 def run_backtest(sd: SeriesData, skus: pd.DataFrame, suppliers: pd.DataFrame,
                  *args, cfg: dict | None = None,
                  abc_xyz: pd.DataFrame | None = None,
-                 sales: pd.DataFrame | None = None) -> pd.DataFrame:
+                 sales: pd.DataFrame | None = None,
+                 hgb_variant: str | None = None) -> pd.DataFrame:
     """三策略 x 四情景蒙特卡洛回测，返回 scenario/strategy + 指标列（rep 均值）。
 
     签名兼容两种调用：run_backtest(sd, skus, suppliers, cfg) 与旧流水线
     run_backtest(sd, skus, suppliers, abc_xyz, cfg, sales=sales)。
     reps 读 cfg["inventory"]["monte_carlo_reps"]。
+    hgb_variant：部署选优变体（流水线传入 rolling_validation 的
+    selected_hgb_variant，保证回测与部署同损失口径）；缺省读 cfg
+    inventory.hgb_variant，再缺省 poisson。
+    sales 传入时初始化继承回测前一日的在手与在途快照。
 
     ABC 硬保证：无论传入什么 abc_xyz（旧流水线传的是全期分档，含回测期
     信息），一律忽略并按回测开始前历史 demand[:, :start] 内部重算，
@@ -484,39 +610,22 @@ def run_backtest(sd: SeriesData, skus: pd.DataFrame, suppliers: pd.DataFrame,
         raise TypeError("run_backtest 需要 cfg（位置或关键字）")
     inv = cfg["inventory"]
     reps = int(inv["monte_carlo_reps"])
-    days = int(inv["backtest_days"])
-    start = sd.n_days - days
-    if start < 1:
-        raise ValueError(f"backtest_days={days} 须小于总天数 {sd.n_days}（需留历史窗口）")
-    # 传入的 abc_xyz 一律忽略（可能含回测期信息）：只用回测前历史分档
-    abc_xyz = _derive_abc(sd, skus, start=0, end=start)
-    meta = _build_meta(sd, skus, suppliers, abc_xyz)
-    initial_stock = None
-    if sales is not None:
-        start_date = sd.dates[start]
-        snap = (sales[sales["date"] < start_date].sort_values("date")
-                .groupby(["sku_id", "warehouse"]).tail(1)
-                .set_index(["sku_id", "warehouse"])["on_hand"])
-        initial_stock = np.array(
-            [snap.loc[(r.sku_id, r.warehouse)] for r in sd.series.itertuples()],
-            dtype=float)
-
-    # t=0 HGB 模型只用回测前历史，各情景/rep 相同，训一次共享（C1 耗时控制）
-    review = int(inv["review_period_days"])
-    hgb_horizon = int(math.ceil(meta["lead_time_mean"].max())) + review
-    observed0 = np.zeros((len(sd.series), sd.n_days))
-    observed0[:, :start] = sd.demand[:, :start]
-    hgb_initial = _train_hgb(sd, observed0, start - 1, hgb_horizon, cfg)
-    if hgb_initial is None:
-        log.warning("历史不足以训练初始 HGB，HGB 策略将退化为历史均值直至可训")
+    setup = _backtest_setup(sd, skus, suppliers, cfg, sales,
+                            hgb_variant=hgb_variant)
+    meta, variant = setup["meta"], setup["variant"]
+    log.info("回测 HGB 变体 %s（与部署选优同口径）", variant)
 
     rows = []
     for scen_name, scen in SCENARIOS.items():
         for policy in STRATEGIES:
             for rep in range(reps):
                 rng = np.random.default_rng(cfg["seed"] + rep)  # 三策略同种子配对
-                m = _simulate(sd, meta, cfg, scen, policy, rng, initial_stock,
-                              hgb_initial=hgb_initial if policy == STRATEGY_HGB else None)
+                m = _simulate(sd, meta, cfg, scen, policy, rng,
+                              setup["initial_stock"],
+                              hgb_initial=(setup["hgb_initial"]
+                                           if policy == STRATEGY_HGB else None),
+                              initial_pipeline=setup["initial_pipeline"],
+                              hgb_variant=variant)
                 rows.append({"scenario": scen_name, "strategy": policy,
                              "rep": rep, **m})
         log.info("回测情景 %s 完成（%d reps x %d 策略）", scen_name, reps, len(STRATEGIES))
@@ -532,3 +641,114 @@ def run_backtest(sd: SeriesData, skus: pd.DataFrame, suppliers: pd.DataFrame,
     summary["scenario"] = summary["scenario"].astype(str)
     summary["strategy"] = summary["strategy"].astype(str)
     return summary
+
+
+FAIRNESS_SS_MULTIPLIERS = (0.0, 0.5, 1.0, 1.5, 2.0)
+
+
+def run_fairness_sweep(sd: SeriesData, skus: pd.DataFrame,
+                       suppliers: pd.DataFrame, cfg: dict,
+                       sales: pd.DataFrame | None = None,
+                       hgb_variant: str | None = None,
+                       multipliers: tuple[float, ...] = FAIRNESS_SS_MULTIPLIERS,
+                       scenario: str = "基准") -> pd.DataFrame:
+    """公平性扫描：基准情景下历史/HGB 两策略扫安全库存倍数。
+
+    两策略同倍数网格、同种子配对（每 rep 需求/交期随机流一致）、
+    同初始在手+在途；HGB 变体与部署选优同口径。倍数 1.0 即正式
+    口径点，应与 run_backtest 基准行一致。HGB 已训模型按需求路径
+    缓存复用（训练不依赖倍数），扫描不重复训练。
+    返回列：scenario/strategy/ss_multiplier + METRIC_COLS（rep 均值）。
+    """
+    inv = cfg["inventory"]
+    reps = int(inv["monte_carlo_reps"])
+    setup = _backtest_setup(sd, skus, suppliers, cfg, sales,
+                            hgb_variant=hgb_variant)
+    scen = SCENARIOS[scenario]
+    cache: dict = {}
+    rows = []
+    for policy in (STRATEGY_HIST, STRATEGY_HGB):
+        for mult in multipliers:
+            for rep in range(reps):
+                rng = np.random.default_rng(cfg["seed"] + rep)
+                m = _simulate(sd, setup["meta"], cfg, scen, policy, rng,
+                              setup["initial_stock"],
+                              hgb_initial=(setup["hgb_initial"]
+                                           if policy == STRATEGY_HGB else None),
+                              initial_pipeline=setup["initial_pipeline"],
+                              hgb_variant=setup["variant"],
+                              ss_multiplier=float(mult),
+                              hgb_model_cache=cache,
+                              cache_key=(scenario, rep))
+                rows.append({"scenario": scenario, "strategy": policy,
+                             "ss_multiplier": float(mult), "rep": rep, **m})
+        log.info("公平性扫描 %s 完成（%d 倍数 x %d reps）",
+                 policy, len(multipliers), reps)
+    detail = pd.DataFrame(rows)
+    return (detail.groupby(["scenario", "strategy", "ss_multiplier"],
+                           sort=False)[METRIC_COLS]
+            .mean().round(4).reset_index())
+
+
+def _interp_curve(x: np.ndarray, y: np.ndarray, x0: float) -> float | None:
+    """单调化后线性插值：x 升序去重（y 取同 x 均值），x0 超出范围返回 None。"""
+    order = np.argsort(x)
+    xs, ys = np.asarray(x, float)[order], np.asarray(y, float)[order]
+    ux, inv_idx = np.unique(xs, return_inverse=True)
+    uy = np.array([ys[inv_idx == i].mean() for i in range(len(ux))])
+    if len(ux) < 2 or x0 < ux[0] or x0 > ux[-1]:
+        return None
+    return float(np.interp(x0, ux, uy))
+
+
+def iso_compare(sweep: pd.DataFrame) -> dict:
+    """同满足率/同库存插值对照（历史均值 vs HGB，正式口径倍数 1.0 为锚）。
+
+    以 HGB 倍数 1.0 点为锚：在历史策略扫描曲线上插值
+    ① 同满足率（fill_rate）下的平均库存，② 同平均库存下的满足率；
+    再以历史倍数 1.0 点为锚反向插值 HGB 曲线作交叉核对。
+    锚点超出对方曲线范围时对应项为 None（不外推）。
+    """
+    def curve(policy):
+        g = sweep[sweep["strategy"] == policy].sort_values("ss_multiplier")
+        return g
+    hist, hgb = curve(STRATEGY_HIST), curve(STRATEGY_HGB)
+    def anchor(g):
+        row = g[np.isclose(g["ss_multiplier"], 1.0)]
+        if len(row) != 1:
+            raise ValueError("扫描须含 ss_multiplier=1.0 正式口径点")
+        return row.iloc[0]
+    ha, ga = anchor(hist), anchor(hgb)
+    hist_inv_at_hgb_fill = _interp_curve(
+        hist["fill_rate"].values, hist["avg_inventory"].values,
+        float(ga["fill_rate"]))
+    hist_fill_at_hgb_inv = _interp_curve(
+        hist["avg_inventory"].values, hist["fill_rate"].values,
+        float(ga["avg_inventory"]))
+    hgb_inv_at_hist_fill = _interp_curve(
+        hgb["fill_rate"].values, hgb["avg_inventory"].values,
+        float(ha["fill_rate"]))
+    hgb_fill_at_hist_inv = _interp_curve(
+        hgb["avg_inventory"].values, hgb["fill_rate"].values,
+        float(ha["avg_inventory"]))
+    return {
+        "anchor_ss_multiplier": 1.0,
+        "hist_fill_rate": float(ha["fill_rate"]),
+        "hist_avg_inventory": float(ha["avg_inventory"]),
+        "hgb_fill_rate": float(ga["fill_rate"]),
+        "hgb_avg_inventory": float(ga["avg_inventory"]),
+        "point_fill_diff_pp": float((ga["fill_rate"] - ha["fill_rate"]) * 100),
+        "point_inventory_diff_pct": float(
+            (ga["avg_inventory"] / ha["avg_inventory"] - 1) * 100),
+        "hist_inventory_at_hgb_fill_rate": hist_inv_at_hgb_fill,
+        "iso_fill_inventory_diff_pct": (
+            float((ga["avg_inventory"] / hist_inv_at_hgb_fill - 1) * 100)
+            if hist_inv_at_hgb_fill else None),
+        "hist_fill_rate_at_hgb_inventory": hist_fill_at_hgb_inv,
+        "iso_inventory_fill_diff_pp": (
+            float((ga["fill_rate"] - hist_fill_at_hgb_inv) * 100)
+            if hist_fill_at_hgb_inv is not None else None),
+        "hgb_inventory_at_hist_fill_rate": hgb_inv_at_hist_fill,
+        "hgb_fill_rate_at_hist_inventory": hgb_fill_at_hist_inv,
+        "method": "安全库存倍数扫描曲线线性插值（不外推），同种子配对",
+    }
